@@ -7,6 +7,7 @@ import { ClaudeDriver, type ClaudeDriverEnv } from "./Drivers/ClaudeDriver.ts";
 import { CodexDriver, type CodexDriverEnv } from "./Drivers/CodexDriver.ts";
 import { CopilotDriver, type CopilotDriverEnv } from "@t3tools/provider-copilot/server";
 import { CursorDriver, type CursorDriverEnv } from "@t3tools/provider-cursor/server";
+import { DimDriver, type DimDriverEnv } from "@t3tools/provider-dim/server";
 import { FxDriver, type FxDriverEnv } from "@t3tools/provider-fx/server";
 import { OpenCodeDriver, type OpenCodeDriverEnv } from "@t3tools/provider-opencode/server/driver";
 import { MuseDriver, type MuseDriverEnv } from "@t3tools/provider-muse/server/driver";
@@ -24,6 +25,7 @@ export type BuiltInDriversEnv =
   | CodexDriverEnv
   | CopilotDriverEnv
   | CursorDriverEnv
+  | DimDriverEnv
   | FxDriverEnv
   | KiroDriverEnv
   | OpenCodeDriverEnv
@@ -41,6 +43,7 @@ export const BUILT_IN_DRIVERS: ReadonlyArray<AnyProviderDriver<BuiltInDriversEnv
   KiroDriver,
   PiDriver,
   MuseDriver,
+  DimDriver,
   AcpRegistryDriver,
 ];
 
