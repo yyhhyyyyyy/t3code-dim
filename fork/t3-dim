@@ -1009,6 +1009,37 @@ cmd_uninstall() {
   fi
 }
 
+# A rebased lockfile hunk keeps the versions and patch hashes it was written against, so each
+# upstream dependency bump left provider-dim pointing at entries upstream had dropped. Rebuild the
+# fork's additions on top of upstream's lockfile instead, and fold them into the last fork commit
+# that touches it. `rebase --autosquash` without `-i` needs git 2.44+.
+rebuild_lockfile() {
+  local _removed _target
+  git -C "$REPO" checkout upstream/main -- pnpm-lock.yaml || return 1
+  (cd "$REPO" && pnpm install --lockfile-only) || return 1
+  _removed=$(git -C "$REPO" diff --numstat upstream/main -- pnpm-lock.yaml | awk '{ print $2 }')
+  if [ "${_removed:-0}" != "0" ]; then
+    echo "pnpm changed $_removed line(s) of upstream's lockfile; the fork may only add lines"
+    return 1
+  fi
+  if git -C "$REPO" diff --quiet HEAD -- pnpm-lock.yaml; then
+    git -C "$REPO" reset -q -- pnpm-lock.yaml
+    return 0
+  fi
+  _target=$(git -C "$REPO" log -1 --format=%H upstream/main..HEAD -- pnpm-lock.yaml)
+  if [ -z "$_target" ]; then
+    echo "no fork commit touches pnpm-lock.yaml to fold the rebuilt lockfile into"
+    return 1
+  fi
+  git -C "$REPO" add pnpm-lock.yaml &&
+    git -C "$REPO" commit --quiet --no-verify --fixup="$_target" &&
+    git -C "$REPO" rebase --autosquash upstream/main || return 1
+  if git -C "$REPO" log --format=%s upstream/main..HEAD | grep -q '^fixup! '; then
+    echo "the lockfile fixup was not squashed (git older than 2.44?)"
+    return 1
+  fi
+}
+
 # Keeps origin/main as upstream/main plus the fork's own commits on top, with no
 # merge commits, so `git log upstream/main..origin/main` is exactly the fork.
 cmd_sync() {
@@ -1050,6 +1081,13 @@ cmd_sync() {
     git -C "$REPO" rebase --abort >>"$_log" 2>&1 || true
     warn "the fork's commits do not rebase cleanly onto upstream/main; nothing was pushed"
     if [ -n "$_conflicts" ]; then printf 'conflicted files:\n%s\n' "$_conflicts" >&2; fi
+    tail -n 20 "$_log" >&2 || true
+    exit 1
+  fi
+  log "rebuilding the fork's lockfile entries on upstream's lockfile"
+  if ! rebuild_lockfile >>"$_log" 2>&1; then
+    git -C "$REPO" checkout HEAD -- pnpm-lock.yaml >>"$_log" 2>&1 || true
+    warn "could not rebuild the lockfile; nothing was pushed (see $_log)"
     tail -n 20 "$_log" >&2 || true
     exit 1
   fi
@@ -1095,7 +1133,7 @@ t3-dim — run this fork's T3 Code server as a background launchd agent on macOS
   t3-dim status                                agent, release, server health and Dim provider state
   t3-dim logs [-f]                             tail the server logs (or follow them)
   t3-dim pair                                  mint a pairing link for this server
-  t3-dim sync [--dry-run]                      rebase onto upstream/main, run checks, force-push origin/main
+  t3-dim sync [--dry-run]                      rebase onto upstream/main, rebuild the lockfile, run checks, force-push origin/main
   t3-dim uninstall [--purge]                   unload the agent (--purge also drops releases and clone)
   t3-dim help                                  this text
 
