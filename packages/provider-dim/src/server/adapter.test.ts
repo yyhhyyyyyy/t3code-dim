@@ -42,9 +42,10 @@ import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
 
 import { DIM_PROVIDER, makeDimAdapterV2 } from "./adapter.ts";
+import { dimMcpBindingId } from "./mcpBinding.ts";
 import type { DimNotice } from "./protocol.ts";
 import type { DimConnection } from "./transport.ts";
-import { DimTransportError } from "./transport.ts";
+import { DimRpcError, DimTransportError } from "./transport.ts";
 
 const INSTANCE_ID = ProviderInstanceId.make("dim");
 const THREAD_ID = ThreadId.make("thread-adapter");
@@ -101,6 +102,8 @@ class FakeDim {
   disallowedTools: string[] = [];
   failSubmit = false;
   failStop = false;
+  mcpAttachConflicts = 0;
+  mcpRenewMissing = 0;
   failModelUpdate = false;
   failPermissionUpdate = false;
   failFork = false;
@@ -214,7 +217,7 @@ class FakeDim {
   private request(
     method: string,
     params: Record<string, unknown>,
-  ): Effect.Effect<unknown, DimTransportError> {
+  ): Effect.Effect<unknown, DimTransportError | DimRpcError> {
     this.requests.push({ method, params });
     const self = this;
     return Effect.gen(function* () {
@@ -291,9 +294,29 @@ class FakeDim {
           }
           return {};
         case "session.detach":
-        case "session.mcp_temporary.attach":
-        case "session.mcp_temporary.renew":
         case "session.mcp_temporary.detach":
+          return {};
+        case "session.mcp_temporary.attach":
+          if (self.mcpAttachConflicts > 0) {
+            self.mcpAttachConflicts -= 1;
+            return yield* new DimRpcError({
+              method,
+              code: -32000,
+              appError: "mcp_binding_conflict",
+              detail: "Binding id already has different MCP configuration",
+            });
+          }
+          return {};
+        case "session.mcp_temporary.renew":
+          if (self.mcpRenewMissing > 0) {
+            self.mcpRenewMissing -= 1;
+            return yield* new DimRpcError({
+              method,
+              code: -32000,
+              appError: "mcp_binding_missing",
+              detail: "Temporary MCP binding is absent; attach it again",
+            });
+          }
           return {};
         case "session.history":
           return {
@@ -1765,6 +1788,91 @@ describe("DimAdapter import", () => {
         snapshot.messages.map((message) => ({ role: message.role, text: message.text })),
         [{ role: "user", text: "hello from dim" }],
       );
+    }).pipe(Effect.scoped, Effect.provide(layers)),
+  );
+});
+
+describe("DimAdapter T3 MCP binding", () => {
+  const offerT3Mcp = Effect.gen(function* () {
+    const mcp = yield* McpProviderSessions.McpProviderSessions;
+    yield* mcp.set({
+      environmentId: EnvironmentId.make("env-test"),
+      threadId: THREAD_ID,
+      providerSessionId: PROVIDER_SESSION_ID,
+      providerInstanceId: INSTANCE_ID,
+      endpoint: "http://127.0.0.1:1234/mcp",
+      authorizationHeader: "Bearer test",
+      browserToolsAvailable: false,
+    });
+  });
+  const mcpCalls = (fake: FakeDim) =>
+    fake.requests
+      .filter((entry) => entry.method.startsWith("session.mcp_temporary."))
+      .map((entry) => [
+        entry.method.slice("session.mcp_temporary.".length),
+        entry.params["sessionId"],
+        entry.params["bindingId"],
+      ]);
+
+  it("derives one binding id per thread", () => {
+    const id = dimMcpBindingId("thread-a");
+    assert.strictEqual(dimMcpBindingId("thread-a"), id);
+    assert.notStrictEqual(dimMcpBindingId("thread-b"), id);
+    assert.match(id, /^[0-9a-f]{8}-[0-9a-f]{4}-8[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  });
+
+  it.effect("binds a thread's next T3 session under the same id", () =>
+    Effect.gen(function* () {
+      yield* offerT3Mcp;
+      const first = yield* Effect.scoped(
+        Effect.gen(function* () {
+          const harness = yield* openHarness();
+          yield* ensureThread(harness.runtime);
+          return harness.fake;
+        }),
+      );
+      const second = yield* openHarness({ initialNativeThreadId: SESSION_ID });
+      yield* ensureThread(second.runtime);
+      const id = dimMcpBindingId(THREAD_ID);
+      assert.deepEqual(mcpCalls(first), [
+        ["attach", SESSION_ID, id],
+        ["detach", SESSION_ID, id],
+      ]);
+      assert.deepEqual(mcpCalls(second.fake), [["attach", SESSION_ID, id]]);
+    }).pipe(Effect.scoped, Effect.provide(layers)),
+  );
+
+  it.effect("binds again when Dim reports the binding missing", () =>
+    Effect.gen(function* () {
+      yield* offerT3Mcp;
+      const harness = yield* openHarness();
+      yield* ensureThread(harness.runtime);
+      yield* TestClock.adjust("15 seconds");
+      assert.strictEqual(harness.fake.requestsOf("session.mcp_temporary.attach").length, 1);
+      harness.fake.mcpRenewMissing = 1;
+      yield* TestClock.adjust("15 seconds");
+      const attaches = harness.fake.requestsOf("session.mcp_temporary.attach");
+      assert.strictEqual(attaches.length, 2);
+      assert.strictEqual(attaches[1]!["bindingId"], dimMcpBindingId(THREAD_ID));
+      yield* TestClock.adjust("15 seconds");
+      assert.strictEqual(harness.fake.requestsOf("session.mcp_temporary.renew").length, 3);
+    }).pipe(Effect.scoped, Effect.provide(layers)),
+  );
+
+  it.effect("replaces a binding Dim holds with another configuration", () =>
+    Effect.gen(function* () {
+      yield* offerT3Mcp;
+      const harness = yield* openHarness();
+      harness.fake.mcpAttachConflicts = 1;
+      yield* ensureThread(harness.runtime);
+      const id = dimMcpBindingId(THREAD_ID);
+      assert.deepEqual(mcpCalls(harness.fake), [
+        ["attach", SESSION_ID, id],
+        ["detach", SESSION_ID, id],
+        ["attach", SESSION_ID, id],
+      ]);
+      yield* TestClock.adjust("15 seconds");
+      assert.strictEqual(harness.fake.requestsOf("session.mcp_temporary.renew").length, 1);
     }).pipe(Effect.scoped, Effect.provide(layers)),
   );
 });
