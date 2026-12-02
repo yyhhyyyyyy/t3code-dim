@@ -82,8 +82,9 @@ import {
 } from "./protocol.ts";
 import type { McpProviderSessionConfig } from "@t3tools/provider-core/server/mcpSession";
 import type { DimDaemonError } from "./daemon.ts";
+import { dimMcpBindingId } from "./mcpBinding.ts";
 import { dimSkillMentionText, hasDimSkillMention } from "./prompts.ts";
-import type { DimConnection, DimConnectionError } from "./transport.ts";
+import { DimRpcError, type DimConnection, type DimConnectionError } from "./transport.ts";
 
 export const DIM_PROVIDER: ProviderDriverKind = ProviderDriverKind.make("dim");
 
@@ -183,6 +184,10 @@ const DIM_CAPABILITIES: OrchestrationV2ProviderCapabilities = {
 
 const isProviderAdapterProtocolError = Schema.is(ProviderAdapter.ProviderAdapterProtocolError);
 const encodeJsonValue = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
+
+const isDimRpcError = Schema.is(DimRpcError);
+const isDimAppError = (error: unknown, appError: string) =>
+  isDimRpcError(error) && error.appError === appError;
 
 const STREAM_FLUSH_MS = 50;
 const DIM_MCP_LEASE_RENEW = "15 seconds";
@@ -1990,37 +1995,58 @@ export const makeDimAdapterV2 = Effect.fn("DimAdapter.make")(function* (
         headers: { Authorization: config.authorizationHeader },
       });
 
+      const bindMcp = Effect.fn("DimAdapter.bindMcp")(function* (
+        threadId: ThreadId,
+        sessionId: string,
+        bindingId: string,
+      ) {
+        const config = yield* mcpSessions
+          .read(threadId)
+          .pipe(Effect.orElseSucceed(() => undefined));
+        if (config === undefined) return false;
+        const attach = () =>
+          connection.request(
+            "session.mcp_temporary.attach",
+            { sessionId, bindingId, servers: { t3: mcpServerConfig(config) } },
+            { timeout: DIM_MCP_ATTACH_TIMEOUT },
+          );
+        const attached = yield* attach().pipe(
+          // An earlier T3 session of this thread left the binding live with another credential.
+          Effect.catchIf(
+            (error) => isDimAppError(error, "mcp_binding_conflict"),
+            () =>
+              connection
+                .request("session.mcp_temporary.detach", { sessionId, bindingId })
+                .pipe(Effect.andThen(attach())),
+          ),
+          Effect.result,
+        );
+        return attached._tag === "Success";
+      });
+
       const attachMcp = Effect.fn("DimAdapter.attachMcp")(function* (
         threadId: ThreadId,
         sessionId: string,
       ) {
         if (mcpAttachedFor === sessionId) return;
-        const config = yield* mcpSessions
-          .read(threadId)
-          .pipe(Effect.orElseSucceed(() => undefined));
-        if (config === undefined) return;
-        mcpBindingId ??= yield* randomUuidV4;
-        const attached = yield* connection
-          .request(
-            "session.mcp_temporary.attach",
-            {
-              sessionId,
-              bindingId: mcpBindingId,
-              servers: { t3: mcpServerConfig(config) },
-            },
-            { timeout: DIM_MCP_ATTACH_TIMEOUT },
-          )
-          .pipe(Effect.result);
-        if (attached._tag === "Failure") return;
+        const bindingId = dimMcpBindingId(threadId);
+        if (!(yield* bindMcp(threadId, sessionId, bindingId))) return;
+        mcpBindingId = bindingId;
         mcpAttachedFor = sessionId;
         if (mcpRenew !== null) yield* Fiber.interrupt(mcpRenew);
         mcpRenew = yield* Effect.forever(
           Effect.gen(function* () {
             yield* Effect.sleep(DIM_MCP_LEASE_RENEW);
-            if (mcpBindingId === null) return;
-            yield* connection
-              .request("session.mcp_temporary.renew", { sessionId, bindingId: mcpBindingId })
-              .pipe(Effect.ignore);
+            const renewed = yield* connection
+              .request("session.mcp_temporary.renew", { sessionId, bindingId })
+              .pipe(Effect.result);
+            // Dim drops a binding whose lease lapsed; bind it again under the same id.
+            if (
+              renewed._tag === "Failure" &&
+              isDimAppError(renewed.failure, "mcp_binding_missing")
+            ) {
+              yield* bindMcp(threadId, sessionId, bindingId);
+            }
           }),
         ).pipe(Effect.forkIn(scope));
       });
