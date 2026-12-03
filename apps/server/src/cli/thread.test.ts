@@ -925,6 +925,86 @@ it.effect("configure sets the model, then prints what the thread now uses", () =
   ),
 );
 
+it.effect("send starts a fresh context only when --fresh-context asks for one", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-thread-send-fresh-" });
+    const schemaPath = path.join(baseDir, "schema.json");
+    yield* fs.writeFileString(schemaPath, '{"type":"object"}');
+    yield* persistServerRuntimeState({
+      path: path.join(baseDir, "userdata", "server-runtime.json"),
+      state: yield* makePersistedServerRuntimeState({
+        config: { host: "127.0.0.1", devUrl: undefined },
+        port: 3_773,
+      }),
+    });
+    const sends: Array<unknown> = [];
+    const withSession = provideToolSession((tool, args) => {
+      if (tool === "t3_pending_request") {
+        return Effect.succeed({ structuredContent: { requestIds: [] } });
+      }
+      if (tool !== "t3_thread_send") return Effect.die(`unexpected ${tool} call`);
+      sends.push(args);
+      return Effect.succeed({
+        structuredContent: {
+          threadId,
+          messageId: "message-1",
+          runId,
+          status: "queued",
+          delivery: "queued",
+        },
+      });
+    });
+    const send = (...flags: ReadonlyArray<string>) =>
+      Command.runWith(threadCommand, { version: "0.0.0" })([
+        "send",
+        threadId,
+        "Check the queue",
+        "--base-dir",
+        baseDir,
+        ...flags,
+      ]).pipe(withSession);
+
+    yield* send();
+    yield* send("--fresh-context", "--output-schema", schemaPath, "--json");
+
+    assert.deepStrictEqual(sends, [
+      { threadId, message: "Check the queue", mode: "queue" },
+      {
+        threadId,
+        message: "Check the queue",
+        mode: "queue",
+        freshContext: true,
+        outputSchema: { type: "object" },
+      },
+    ]);
+    const lines = yield* TestConsole.logLines;
+    assert.strictEqual(lines.at(-2), "Queued.");
+    assert.deepStrictEqual(JSON.parse(String(lines.at(-1))), {
+      threadId,
+      messageId: "message-1",
+      runId,
+      status: "queued",
+      delivery: "queued",
+    });
+    yield* Command.runWith(threadCommand, { version: "0.0.0" })(["send", "--help"]).pipe(
+      withSession,
+    );
+    assert.include((yield* TestConsole.logLines).join("\n"), "--fresh-context");
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(
+      Layer.mergeAll(
+        NodeServices.layer,
+        NodeCrypto.layer,
+        NetService.layer,
+        ConfigProvider.layer(ConfigProvider.fromEnv({ env: { T3CODE_PORT: "3773" } })),
+      ),
+    ),
+  ),
+);
+
 it.effect("show counts the replacement reply even when a withdrawn draft sorts last", () =>
   Effect.gen(function* () {
     const message = { type: "assistant_message", status: "completed", text: "" };
