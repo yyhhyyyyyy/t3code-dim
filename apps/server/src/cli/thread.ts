@@ -938,6 +938,12 @@ const outputSchemaFlag = Flag.String("output-schema").pipe(
   ),
   Flag.optional,
 );
+const freshContextFlag = Flag.Boolean("fresh-context").pipe(
+  Flag.withDescription(
+    "Run the message in a new provider session of the same thread, without its earlier context, like /clear.",
+  ),
+  Flag.withDefault(false),
+);
 const decodeOutputSchema = Schema.decodeUnknownEffect(
   Schema.fromJsonString(Schema.Record(Schema.String, Schema.Json)),
 );
@@ -1150,6 +1156,7 @@ const threadSendCommand = Command.make("send", {
   thread: threadArgument,
   message: messageArgument,
   outputSchema: outputSchemaFlag,
+  freshContext: freshContextFlag,
   wait: waitFlag,
   json: jsonFlag,
 }).pipe(
@@ -1185,7 +1192,13 @@ const threadSendCommand = Command.make("send", {
           }
           const sent = yield* tools.call(
             "t3_thread_send",
-            { threadId, message, mode: "queue", ...output },
+            {
+              threadId,
+              message,
+              mode: "queue",
+              ...(flags.freshContext ? { freshContext: true } : {}),
+              ...output,
+            },
             OrchestratorMcpThreadSendResult,
           );
           if (flags.wait) {
