@@ -116,6 +116,43 @@ describe("connectDim", () => {
     ),
   );
 
+  it.live("greets a daemon that predates hello features once more without them", () => {
+    const greetings: Array<Record<string, unknown>> = [];
+    return withServer(
+      (socket) => {
+        socket.setEncoding("utf8");
+        socket.on("data", (chunk: string) => {
+          for (const line of chunk.split("\n").filter(Boolean)) {
+            const frame = JSON.parse(line) as { id: number; params: Record<string, unknown> };
+            greetings.push(frame.params);
+            respond(
+              socket,
+              frame.id,
+              "features" in frame.params
+                ? {
+                    error: {
+                      code: -32602,
+                      message: "unknown field `features`",
+                      data: { appError: "invalid_params" },
+                    },
+                  }
+                : { result: helloResult(4) },
+            );
+          }
+        });
+      },
+      (endpoint) =>
+        Effect.gen(function* () {
+          const connection = yield* connectDim({ endpoint, clientName: "test" });
+          assert.strictEqual(connection.hello.protocolVersion, 4);
+          assert.deepEqual(
+            greetings.map((params) => params.features),
+            [["session.mcp.identity"], undefined],
+          );
+        }),
+    );
+  });
+
   it.live("refuses a daemon that speaks another protocol version", () =>
     withServer(
       (socket) => {

@@ -55,7 +55,12 @@ import {
   dimProviderFailure,
   dimAskUserQuestions,
   dimToolCalls,
+  dimFileSearchResults,
+  dimMcpIdentity,
+  dimMcpToolPresentation,
+  dimSearchPreview,
   dimToolItemKind,
+  dimToolTitle,
   dimRollbackCut,
   dimToolResults,
   dimLatestTurnEndSequence,
@@ -63,6 +68,7 @@ import {
   dimTurnEnd,
   dimTurnEndSequence,
   dimUserInput,
+  type DimMcpIdentity,
 } from "./events.ts";
 import {
   DIM_BRANCH,
@@ -235,6 +241,8 @@ interface ToolItemState {
   readonly name: string;
   readonly startedAt: DateTime.Utc;
   input: Record<string, unknown>;
+  /** The MCP server and tool behind the call, when Dim names them. */
+  mcp?: DimMcpIdentity;
   status: "running" | "completed" | "failed" | "cancelled" | "interrupted";
   output?: string;
   structured?: unknown;
@@ -772,7 +780,7 @@ export const makeDimAdapter = Effect.fn("DimAdapter.make")(function* (options: D
         completedAt: DateTime.Utc | null,
       ) {
         const emittedAt = completedAt ?? (yield* DateTime.now);
-        const kind = dimToolItemKind(tool.name);
+        const kind = tool.mcp === undefined ? dimToolItemKind(tool.name) : "dynamic_tool";
         yield* emitNode(
           turn,
           tool.nativeItemId,
@@ -792,7 +800,7 @@ export const makeDimAdapter = Effect.fn("DimAdapter.make")(function* (options: D
         const base = {
           ...itemBase(turn, tool.nativeItemId, tool.startedAt, emittedAt),
           status: tool.status,
-          title: tool.name,
+          title: dimToolTitle(tool.name, tool.input),
           completedAt,
         };
         // Code Mode children have no row of their own, so their calls read in the parent's output.
@@ -832,13 +840,44 @@ export const makeDimAdapter = Effect.fn("DimAdapter.make")(function* (options: D
           });
           return;
         }
+        if (kind === "file_search") {
+          const pattern = recordString(tool.input, "pattern");
+          const results = dimFileSearchResults(tool.input, output, tool.structured);
+          yield* emit({
+            type: "turn_item.updated",
+            driver: DIM_PROVIDER,
+            turnItem: {
+              ...base,
+              type: "file_search",
+              ...(pattern === undefined ? {} : { pattern }),
+              ...(results === undefined ? {} : { results }),
+            },
+          });
+          return;
+        }
+        if (kind === "web_search") {
+          // `patterns` would replace the title's "Searched web for" with the bare query.
+          const snippet = dimSearchPreview(output);
+          yield* emit({
+            type: "turn_item.updated",
+            driver: DIM_PROVIDER,
+            turnItem: {
+              ...base,
+              type: "web_search",
+              ...(snippet === undefined ? {} : { results: [{ snippet }] }),
+            },
+          });
+          return;
+        }
+        const mcp = tool.mcp === undefined ? undefined : dimMcpToolPresentation(tool.mcp);
         yield* emit({
           type: "turn_item.updated",
           driver: DIM_PROVIDER,
           turnItem: {
             ...base,
+            ...mcp,
             type: "dynamic_tool",
-            toolName: tool.name,
+            toolName: mcp?.toolName ?? tool.name,
             input: tool.input,
             ...(output === undefined ? {} : { output }),
           },
@@ -1404,11 +1443,13 @@ export const makeDimAdapter = Effect.fn("DimAdapter.make")(function* (options: D
           if (callId === undefined || toolName === undefined) return;
           if (toolName === "ask_user" || turn.toolItems.has(callId)) return;
           const startedAt = yield* DateTime.now;
+          const mcp = dimMcpIdentity(recordField(data, "mcp"));
           turn.toolItems.set(callId, {
             nativeItemId: `tool:${callId}`,
             name: toolName,
             startedAt,
             input: {},
+            ...(mcp === undefined ? {} : { mcp }),
             status: "running",
             childActivity: [],
           });
@@ -1426,11 +1467,13 @@ export const makeDimAdapter = Effect.fn("DimAdapter.make")(function* (options: D
               name: call.name,
               startedAt,
               input: call.input,
+              ...(call.mcp === undefined ? {} : { mcp: call.mcp }),
               status: "running",
               childActivity: [],
             });
           } else {
             existing.input = call.input;
+            if (call.mcp !== undefined) existing.mcp = call.mcp;
           }
           yield* emitToolItem(turn, turn.toolItems.get(call.callId)!, null);
           return;
