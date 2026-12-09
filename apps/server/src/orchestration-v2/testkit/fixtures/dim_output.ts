@@ -219,7 +219,7 @@ export function assertDimCodeModeOutput(
   assertAssistantTextIncludes(projection, "code mode fixture complete");
   const tools = projection.turnItems.filter((item) => item.type === "dynamic_tool");
   assert.lengthOf(tools, 1, "only the parent Code Mode call gets a row");
-  assert.strictEqual(tools[0]?.title, "codemode");
+  assert.strictEqual(tools[0]?.title, "Run code");
   const output = tools[0]?.type === "dynamic_tool" ? (tools[0].output ?? "") : "";
   assert.include(output, "→ read");
   assert.include(output, "← read:");

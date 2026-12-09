@@ -2393,6 +2393,73 @@ describe("DimAdapter turn content", () => {
   );
 });
 
+describe("DimAdapter tool items", () => {
+  const toolItem = (event: Event, nativeId: string) =>
+    event.type === "turn_item.updated" && event.turnItem.nativeItemRef?.nativeId === nativeId
+      ? event.turnItem
+      : undefined;
+
+  it.effect("presents MCP calls by their identity and searches with their results", () =>
+    Effect.gen(function* () {
+      const harness = yield* openHarness();
+      const thread = yield* ensureThread(harness.runtime);
+      yield* harness.runtime.startTurn(turnInput(thread));
+      harness.fake.pushEvent("input", "applied", { input_id: "input-1", mode: "queue" });
+      harness.fake.pushEvent("turn", "start", { turn_id: "turn-1" });
+      harness.fake.pushEvent("step", "tool-use", {
+        turn_id: "turn-1",
+        request_id: "request-1",
+        call: {
+          id: "call-t3",
+          name: "mcp_t3_delegate_task_h0123456789ab",
+          input: { task: "x" },
+          mcp: { serverId: "temporary:binding-1:t3", toolName: "delegate_task" },
+        },
+      });
+      const t3 = toolItem(
+        yield* harness.waitFor((event) => toolItem(event, "tool:call-t3") !== undefined),
+        "tool:call-t3",
+      );
+      assert.deepInclude(t3, { type: "dynamic_tool", toolName: "t3-code.delegate_task" });
+
+      harness.fake.pushEvent("step", "tool-use", {
+        turn_id: "turn-1",
+        request_id: "request-1",
+        call: { id: "call-grep", name: "grep", input: { pattern: "foo", path: "src" } },
+      });
+      harness.fake.pushEvent("step", "tool-result", {
+        turn_id: "turn-1",
+        request_id: "request-1",
+        results: [
+          {
+            call_id: "call-grep",
+            result: {
+              content: "Matched 1 records in 1 shown files. Not truncated.\n\nsrc/a.ts\n  3| foo()",
+              isError: false,
+              structuredContent: {
+                outputMode: "content",
+                matches: [{ file: "src/a.ts", line: 3, column: 1, content: "foo()" }],
+              },
+            },
+          },
+        ],
+      });
+      const grep = toolItem(
+        yield* harness.waitFor(
+          (event) => toolItem(event, "tool:call-grep")?.status === "completed",
+        ),
+        "tool:call-grep",
+      );
+      assert.deepInclude(grep, {
+        type: "file_search",
+        title: "Searched foo in src",
+        pattern: "foo",
+        results: [{ fileName: "src/a.ts", line: 3, preview: "foo()" }],
+      });
+    }).pipe(Effect.scoped, Effect.provide(layers)),
+  );
+});
+
 describe("DimAdapter Code Mode children", () => {
   const dynamicToolOutput = (event: Event): string | undefined => {
     if (event.type !== "turn_item.updated" || event.turnItem.type !== "dynamic_tool") {
