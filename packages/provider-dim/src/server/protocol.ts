@@ -18,6 +18,9 @@ export const DIM_REQUIRED_FEATURES = [
   "session.input_lookup",
 ] as const;
 
+/** Features the adapter asks the daemon to project; `session.mcp.identity` names each MCP call's server and tool. */
+export const DIM_CLIENT_FEATURES = ["session.mcp.identity"] as const;
+
 export interface DimHelloResult {
   readonly instanceId: string;
   readonly serverVersion: string;

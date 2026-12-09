@@ -1,6 +1,7 @@
 import type {
   MessageId,
   OrchestrationV2ConversationMessage,
+  OrchestrationV2FileSearchResult,
   OrchestrationV2ProviderFailure,
   OrchestrationV2ProviderTurn,
   OrchestrationV2UserInputQuestion,
@@ -8,8 +9,13 @@ import type {
   ProviderRequestKind,
   ServerProviderModel,
   ThreadId,
+  ToolActivityIcon,
+  ToolActivitySource,
 } from "@t3tools/contracts";
+import { mcpToolPresentation } from "@t3tools/provider-core/server/mcpToolPresentation";
+import { splitsSurrogatePair } from "@t3tools/shared/assistantCitations";
 import { createModelCapabilities } from "@t3tools/shared/model";
+import { formatSearchToolLabel } from "@t3tools/shared/toolActivity";
 import * as DateTime from "effect/DateTime";
 
 import {
@@ -47,16 +53,24 @@ export function dimDelta(data: unknown): { requestId: string; delta: string } | 
     : { requestId, delta };
 }
 
-export function dimToolUse(
-  data: unknown,
-): { callId: string; name: string; input: Record<string, unknown> } | null {
+export function dimToolUse(data: unknown): {
+  callId: string;
+  name: string;
+  input: Record<string, unknown>;
+  mcp: DimMcpIdentity | undefined;
+} | null {
   const call = recordField(data, "call");
   if (!isRecord(call)) return null;
   const callId = recordString(call, "id");
   const name = recordString(call, "name");
   if (callId === undefined || name === undefined) return null;
   const input = recordField(call, "input");
-  return { callId, name, input: isRecord(input) ? input : {} };
+  return {
+    callId,
+    name,
+    input: isRecord(input) ? input : {},
+    mcp: dimMcpIdentity(recordField(call, "mcp")),
+  };
 }
 
 export function dimToolResults(
@@ -172,12 +186,168 @@ export function dimProviderFailure(input: {
   };
 }
 
-export type DimToolItemKind = "command_execution" | "file_change" | "dynamic_tool";
+export type DimToolItemKind =
+  | "command_execution"
+  | "file_change"
+  | "file_search"
+  | "web_search"
+  | "dynamic_tool";
 
 export function dimToolItemKind(name: string): DimToolItemKind {
-  if (name === "exec" || name === "exec_stop") return "command_execution";
+  if (name === "exec" || name === "execute") return "command_execution";
   if (name === "write" || name === "edit") return "file_change";
+  if (name === "grep" || name === "glob") return "file_search";
+  if (name === "web_search") return "web_search";
   return "dynamic_tool";
+}
+
+const inputText = (input: Record<string, unknown>, key: string): string | undefined => {
+  const value = recordString(input, key)?.trim();
+  return value === undefined || value === "" ? undefined : value;
+};
+
+// Only `request` carries a title; the other actions read as what they do to the team.
+const DIM_AGENT_ACTION_TITLES: Readonly<Record<string, string>> = {
+  cancel: "Cancel agent task",
+  close: "Close agent",
+  message: "Message agent",
+  read: "Read agent activity",
+  list: "List agents",
+  inspect: "Inspect agent",
+  result: "Read agent result",
+  models: "List agent models",
+};
+
+/** A Dim call's row title: the title the model gave it, or its action and target. */
+export function dimToolTitle(name: string, input: Record<string, unknown>): string | null {
+  const path = inputText(input, "path");
+  switch (name) {
+    case "exec":
+    case "execute":
+      return inputText(input, "title") ?? null;
+    case "read":
+      return path === undefined ? "Read file" : `Read ${path}`;
+    case "write":
+      return path === undefined ? "Write file" : `Write ${path}`;
+    case "edit":
+      return path === undefined ? "Edit file" : `Edit ${path}`;
+    case "grep":
+      return formatSearchToolLabel({ input }) ?? "Searched files";
+    case "glob":
+      return (
+        formatSearchToolLabel({ globPattern: inputText(input, "pattern"), path }) ??
+        "Searched files"
+      );
+    case "web_search": {
+      const query = inputText(input, "query");
+      return query === undefined ? "Searched the web" : `Searched web for ${query}`;
+    }
+    case "web_fetch": {
+      const url = inputText(input, "url");
+      return url === undefined ? "Fetch web page" : `Fetch ${url}`;
+    }
+    case "skill": {
+      const skill = inputText(input, "skill_name");
+      return skill === undefined ? "Skill" : `Skill: ${skill}`;
+    }
+    case "agent":
+      return (
+        inputText(input, "title") ??
+        DIM_AGENT_ACTION_TITLES[inputText(input, "action") ?? ""] ??
+        "Agent"
+      );
+    case "codemode":
+      return inputText(input, "title") ?? "Run code";
+    case "exec_stop":
+      return "Stop background command";
+    default:
+      return name;
+  }
+}
+
+// Search results ride the timeline wire, unlike tool output, so their text stays a preview.
+const DIM_SEARCH_PREVIEW_CHARS = 8_000;
+
+export function dimSearchPreview(output: string | undefined): string | undefined {
+  const text = output?.trim();
+  if (!text) return undefined;
+  return text.slice(
+    0,
+    splitsSurrogatePair(text, DIM_SEARCH_PREVIEW_CHARS)
+      ? DIM_SEARCH_PREVIEW_CHARS - 1
+      : DIM_SEARCH_PREVIEW_CHARS,
+  );
+}
+
+/** grep and glob results from their structured result, else their text under the search root. */
+export function dimFileSearchResults(
+  input: Record<string, unknown>,
+  output: string | undefined,
+  structured: unknown,
+): ReadonlyArray<OrchestrationV2FileSearchResult> | undefined {
+  let budget = DIM_SEARCH_PREVIEW_CHARS;
+  const matches = (recordArray(structured, "matches") ?? []).flatMap((entry) => {
+    const fileName = recordString(entry, "file");
+    if (!fileName?.trim()) return [];
+    const line = recordNumber(entry, "line");
+    const content = recordString(entry, "content");
+    const fits = content !== undefined && content.length <= budget;
+    if (fits) budget -= content.length;
+    return [
+      {
+        fileName,
+        ...(line !== undefined && Number.isInteger(line) && line > 0 ? { line } : {}),
+        ...(fits ? { preview: content } : {}),
+      },
+    ];
+  });
+  if (matches.length > 0) return matches;
+  const files = (recordArray(structured, "files") ?? []).flatMap((entry) => {
+    const fileName = recordString(entry, "path") ?? recordString(entry, "file");
+    return fileName?.trim() ? [{ fileName }] : [];
+  });
+  if (files.length > 0) return files;
+  const root = inputText(input, "path") ?? inputText(input, "pattern");
+  const preview = dimSearchPreview(output);
+  return root === undefined || preview === undefined ? undefined : [{ fileName: root, preview }];
+}
+
+export interface DimMcpIdentity {
+  readonly serverId: string;
+  readonly toolName: string;
+}
+
+/** The `mcp` member Dim adds to tool events once hello asks for `session.mcp.identity`. */
+export function dimMcpIdentity(value: unknown): DimMcpIdentity | undefined {
+  const serverId = recordString(value, "serverId")?.trim();
+  const toolName = recordString(value, "toolName")?.trim();
+  return serverId && toolName ? { serverId, toolName } : undefined;
+}
+
+// T3 attaches its own tools to each Dim session as the temporary server `t3`.
+const T3_TEMPORARY_MCP_SERVER = /^temporary:[^:]+:t3$/u;
+
+export function dimMcpToolPresentation(identity: DimMcpIdentity): {
+  readonly toolName: string;
+  readonly title: string | null;
+  readonly toolIcon?: ToolActivityIcon;
+  readonly toolSource?: ToolActivitySource;
+} {
+  if (T3_TEMPORARY_MCP_SERVER.test(identity.serverId)) {
+    return { toolName: `t3-code.${identity.toolName}`, title: null };
+  }
+  const server = identity.serverId.startsWith("temporary:")
+    ? identity.serverId.slice(identity.serverId.lastIndexOf(":") + 1)
+    : identity.serverId;
+  const { title, ...presentation } = mcpToolPresentation({
+    serverName: server,
+    toolName: identity.toolName,
+  });
+  return {
+    ...presentation,
+    toolName: `${server}.${identity.toolName}`,
+    title: title ?? identity.toolName,
+  };
 }
 
 export function dimToolCalls(
