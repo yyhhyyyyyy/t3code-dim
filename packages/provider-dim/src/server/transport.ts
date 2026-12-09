@@ -12,6 +12,7 @@ import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
 import {
+  DIM_CLIENT_FEATURES,
   DIM_MAX_FRAME_BYTES,
   DIM_PROTOCOL_VERSION,
   DIM_REQUIRED_FEATURES,
@@ -95,6 +96,7 @@ export interface DimConnection {
 const DEFAULT_REQUEST_TIMEOUT = Duration.seconds(30);
 const encodeJsonLine = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 const isDimTransportError = Schema.is(DimTransportError);
+const isDimRpcError = Schema.is(DimRpcError);
 
 function rpcError(method: string, error: unknown): DimRpcError {
   const code = recordNumber(error, "code") ?? -32603;
@@ -282,11 +284,21 @@ export const connectDim: (
     }).pipe(Effect.ensuring(Effect.sync(() => pending.delete(id))));
   });
 
-  const helloRaw = yield* request("hello", {
-    protocolVersion: DIM_PROTOCOL_VERSION,
-    clientKind: "other",
-    clientName: input.clientName,
-  });
+  const greet = (features: ReadonlyArray<string>) =>
+    request("hello", {
+      protocolVersion: DIM_PROTOCOL_VERSION,
+      clientKind: "other",
+      clientName: input.clientName,
+      ...(features.length === 0 ? {} : { features }),
+    });
+  const helloRaw = yield* greet(DIM_CLIENT_FEATURES).pipe(
+    // Daemons older than these features refuse the unknown hello member; greet them once without.
+    Effect.catchIf(
+      (error) =>
+        isDimRpcError(error) && error.code === -32602 && error.appError === "invalid_params",
+      () => greet([]),
+    ),
+  );
   const hello = yield* Effect.try({
     try: () => decodeHello(helloRaw),
     catch: (cause) =>
