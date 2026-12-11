@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off -- catalog filtering needs the filesystem's realpath.
+// oxlint-disable effecttsgo/node-builtin-import -- catalog filtering needs the filesystem's realpath.
 import * as NodeFS from "node:fs";
 
 import * as Effect from "effect/Effect";
