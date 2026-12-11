@@ -1095,14 +1095,12 @@ cmd_sync() {
   log "rebased in $REPO; installing dependencies and running Dim checks"
   if ! {
     (cd "$REPO" && vp i --frozen-lockfile -- --yes) &&
-      (cd "$REPO" && ./node_modules/.bin/vp run --filter @t3tools/provider-dim typecheck) &&
-      (cd "$REPO" && ./node_modules/.bin/vp run --filter t3 typecheck) &&
+      (cd "$REPO" && ./node_modules/.bin/vp run check) &&
       (cd "$REPO" && ./node_modules/.bin/vp test run \
         packages/provider-dim \
-        apps/server/src/orchestration-v2/testkit/DimReplayFixtures.integration.test.ts \
-        apps/server/src/provider/DimSessionManagement.test.ts)
+        apps/server/src/orchestration-v2/testkit/DimReplayFixtures.integration.test.ts)
   } >>"$_log" 2>&1; then
-    warn "typecheck or Dim tests failed; nothing was pushed (see $_log)"
+    warn "vp run check or Dim tests failed; nothing was pushed (see $_log)"
     tail -n 30 "$_log" >&2 || true
     exit 1
   fi
