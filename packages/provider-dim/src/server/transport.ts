@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off -- NDJSON over a unix socket has no platform abstraction here.
+// oxlint-disable effecttsgo/node-builtin-import -- NDJSON over a unix socket has no platform abstraction here.
 import * as NodeFS from "node:fs";
 import * as NodeNet from "node:net";
 

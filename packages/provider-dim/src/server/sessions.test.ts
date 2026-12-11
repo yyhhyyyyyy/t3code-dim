@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off -- the test needs a real symlink on disk.
+// oxlint-disable effecttsgo/node-builtin-import -- the test needs a real symlink on disk.
 import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as NodeFS from "node:fs";
