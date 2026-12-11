@@ -1,4 +1,3 @@
-// @effect-diagnostics effectFnOpportunity:off -- session-local helpers close over one connection; a span per helper would repeat per session.
 import type {
   ChatAttachment,
   MessageId,
