@@ -1,5 +1,3 @@
-// @effect-diagnostics nodeBuiltinImport:off -- replay transcripts carry JSON objects, not node APIs.
-// @effect-diagnostics effectFnOpportunity:off -- replay helpers are session-local closures.
 import { ProviderReplayEntry, type ProviderReplayTranscript } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";

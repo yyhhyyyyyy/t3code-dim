@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off -- the test drives a real unix socket and temp directory.
+// oxlint-disable effecttsgo/node-builtin-import -- the test drives a real unix socket and temp directory.
 import * as NodeFS from "node:fs";
 import * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
