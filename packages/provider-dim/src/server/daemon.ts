@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off -- the daemon must outlive this process, which Effect's scoped spawner does not model.
+// oxlint-disable effecttsgo/node-builtin-import -- the daemon must outlive this process, which Effect's scoped spawner does not model.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";

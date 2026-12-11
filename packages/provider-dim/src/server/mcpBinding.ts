@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off -- the binding id is a synchronous hash of the thread id.
+// oxlint-disable effecttsgo/node-builtin-import -- the binding id is a synchronous hash of the thread id.
 import * as NodeCrypto from "node:crypto";
 
 /**
