@@ -1009,38 +1009,48 @@ cmd_uninstall() {
   fi
 }
 
-# A rebased lockfile hunk keeps the versions and patch hashes it was written against, so each
-# upstream dependency bump left provider-dim pointing at entries upstream had dropped. When pnpm
-# rejects the rebased lockfile, rebuild the fork's additions on top of upstream's lockfile instead,
-# and fold them into the last fork commit that touches it. A rebased lockfile pnpm accepts is kept:
-# upstream's committed lockfile is not always what a full resolve gives, so a rebuild can rewrite
-# upstream's own peer entries. `rebase --autosquash` without `-i` needs git 2.44+.
+# A rebased lockfile hunk keeps the versions and patch hashes it was written against, so an upstream
+# dependency bump can leave provider-dim pointing at entries upstream dropped. When pnpm rejects the
+# rebased lockfile, let pnpm resolve provider-dim again and fold that into the last fork commit that
+# touches the lockfile. Take only provider-dim's own block from the result: upstream's committed
+# lockfile is not always what a full resolve gives, so pnpm can rewrite upstream's entries too.
+# `rebase --autosquash` without `-i` needs git 2.44+.
 rebuild_lockfile() {
-  local _removed _target
+  local _lock _block _removed _target
+  _lock="$REPO/pnpm-lock.yaml"
   _removed=$(git -C "$REPO" diff --numstat upstream/main HEAD -- pnpm-lock.yaml | awk '{ print $2 }')
-  if [ "${_removed:-0}" = "0" ] && (cd "$REPO" && pnpm install --frozen-lockfile --lockfile-only); then
+  if [ "${_removed:-0}" != "0" ]; then
+    echo "the fork's commits change $_removed line(s) of upstream's lockfile; the fork may only add lines"
+    return 1
+  fi
+  if (cd "$REPO" && pnpm install --frozen-lockfile --lockfile-only); then
     # The check can rewrite the file's ordering even when it accepts it.
     git -C "$REPO" checkout HEAD -- pnpm-lock.yaml
     return
   fi
   git -C "$REPO" checkout upstream/main -- pnpm-lock.yaml || return 1
   (cd "$REPO" && pnpm install --lockfile-only) || return 1
-  _removed=$(git -C "$REPO" diff --numstat upstream/main -- pnpm-lock.yaml | awk '{ print $2 }')
-  if [ "${_removed:-0}" != "0" ]; then
-    echo "pnpm changed $_removed line(s) of upstream's lockfile; the fork may only add lines"
+  _block=$(awk '/^  packages\/provider-dim:$/ { on = 1 } on && /^$/ { exit } on' "$_lock")
+  if [ -z "$_block" ]; then
+    echo "pnpm wrote no packages/provider-dim entry"
     return 1
   fi
-  if git -C "$REPO" diff --quiet HEAD -- pnpm-lock.yaml; then
-    git -C "$REPO" reset -q -- pnpm-lock.yaml
-    return 0
+  git -C "$REPO" show HEAD:pnpm-lock.yaml | DIM_BLOCK="$_block" awk '
+    /^  packages\/provider-dim:$/ { print ENVIRON["DIM_BLOCK"]; skip = 1 }
+    /^$/ { skip = 0 }
+    !skip' >"$_lock" || return 1
+  git -C "$REPO" add pnpm-lock.yaml || return 1
+  if ! (cd "$REPO" && pnpm install --frozen-lockfile --lockfile-only); then
+    echo "pnpm still rejects upstream's lockfile with provider-dim's new entries"
+    return 1
   fi
+  git -C "$REPO" checkout -- pnpm-lock.yaml || return 1
   _target=$(git -C "$REPO" log -1 --format=%H upstream/main..HEAD -- pnpm-lock.yaml)
   if [ -z "$_target" ]; then
     echo "no fork commit touches pnpm-lock.yaml to fold the rebuilt lockfile into"
     return 1
   fi
-  git -C "$REPO" add pnpm-lock.yaml &&
-    git -C "$REPO" commit --quiet --no-verify --fixup="$_target" &&
+  git -C "$REPO" commit --quiet --no-verify --fixup="$_target" &&
     git -C "$REPO" rebase --autosquash upstream/main || return 1
   if git -C "$REPO" log --format=%s upstream/main..HEAD | grep -q '^fixup! '; then
     echo "the lockfile fixup was not squashed (git older than 2.44?)"
