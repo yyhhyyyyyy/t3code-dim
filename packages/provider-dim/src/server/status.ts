@@ -3,7 +3,7 @@ import {
   type ServerProviderAuth,
   type ServerProviderModel,
   type ServerProviderState,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/server";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";

@@ -1,7 +1,7 @@
+import type { MessageId, RuntimeRequestId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type {
-  ChatAttachment,
-  MessageId,
-  ModelSelection,
   OrchestrationV2ExecutionNode,
   OrchestrationV2ProviderCapabilities,
   OrchestrationV2ProviderFailure,
@@ -11,15 +11,15 @@ import type {
   OrchestrationV2RuntimeRequest,
   OrchestrationV2TurnItem,
   OrchestrationV2UserInputQuestion,
-  ProviderApprovalDecision,
-  ProviderInstanceId,
-  ProviderUserInputAnswers,
-  RuntimeRequestId,
-  RuntimeMode,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
+import { type ProviderInstanceId, ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import {
+  type ProviderApprovalDecision,
+  type ProviderUserInputAnswers,
+  type RuntimeMode,
+  isRuntimeModeAbove,
+} from "@t3tools/contracts/providerPolicy";
 import * as Cause from "effect/Cause";
-import { isRuntimeModeAbove, ProviderDriverKind } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
