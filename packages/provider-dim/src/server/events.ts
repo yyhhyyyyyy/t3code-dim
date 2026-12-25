@@ -1,17 +1,15 @@
+import type { MessageId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ProviderOptionDescriptor } from "@t3tools/contracts/model";
 import type {
-  MessageId,
   OrchestrationV2ConversationMessage,
   OrchestrationV2FileSearchResult,
   OrchestrationV2ProviderFailure,
   OrchestrationV2ProviderTurn,
   OrchestrationV2UserInputQuestion,
-  ProviderOptionDescriptor,
-  ProviderRequestKind,
-  ServerProviderModel,
-  ThreadId,
-  ToolActivityIcon,
-  ToolActivitySource,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
+import type { ProviderRequestKind } from "@t3tools/contracts/providerPolicy";
+import type { ToolActivityIcon, ToolActivitySource } from "@t3tools/contracts/providerRuntime";
+import type { ServerProviderModel } from "@t3tools/contracts/server";
 import { mcpToolPresentation } from "@t3tools/provider-core/server/mcpToolPresentation";
 import { splitsSurrogatePair } from "@t3tools/shared/assistantCitations";
 import { createModelCapabilities } from "@t3tools/shared/model";
