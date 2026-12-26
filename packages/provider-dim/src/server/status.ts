@@ -76,6 +76,7 @@ export function makePendingDimProvider(settings: DimSettings): SnapshotDraft {
     showInteractionModeToggle: DIM_PRESENTATION.showInteractionModeToggle,
     reportsContextWindow: DIM_PRESENTATION.reportsContextWindow,
     supportsConversationRollback: DIM_PRESENTATION.supportsConversationRollback,
+    supportsTextGeneration: false,
     enabled: settings.enabled,
     installed: false,
     version: null,
