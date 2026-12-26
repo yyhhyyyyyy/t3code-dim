@@ -46,6 +46,7 @@ import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
 
 import { DIM_PROVIDER, makeDimAdapter } from "./adapter.ts";
 import { DimDaemonError } from "./daemon.ts";
+import { dimInstructionsWrittenByT3, dimSessionInstructions } from "./instructions.ts";
 import { dimMcpBindingId } from "./mcpBinding.ts";
 import { type DimNotice, isRecord, recordString } from "./protocol.ts";
 import type { DimConnection } from "./transport.ts";
@@ -109,6 +110,7 @@ class FakeDim {
   disallowedTools: string[] = [];
   failSubmit = false;
   failStop = false;
+  failMcpAttach = false;
   mcpAttachConflicts = 0;
   mcpRenewMissing = 0;
   failModelUpdate = false;
@@ -134,6 +136,10 @@ class FakeDim {
   attachTitle: string | null = null;
   attachedRunning = false;
   features: string[] = ["session.create", "session.submit", "session.fork"];
+  hostConfigVersion = 0;
+  hostConfigAppend = "";
+  hostConfigChangedElsewhere = false;
+  hostConfigGetNever = false;
   skills: ReadonlyArray<{ readonly name: string; readonly userInvocable: boolean }> = [
     { name: "dimfixture", userInvocable: true },
     { name: "operatoronly", userInvocable: false },
@@ -256,6 +262,10 @@ class FakeDim {
     return Effect.gen(function* () {
       switch (method) {
         case "session.create":
+          if (typeof params["appendSystemPrompt"] === "string") {
+            self.hostConfigAppend = params["appendSystemPrompt"];
+            self.hostConfigVersion = 0;
+          }
           return {
             sessionId: SESSION_ID,
             model: { providerId: "fixture", modelId: "fixture" },
@@ -330,6 +340,9 @@ class FakeDim {
         case "session.mcp_temporary.detach":
           return {};
         case "session.mcp_temporary.attach":
+          if (self.failMcpAttach) {
+            return yield* new DimTransportError({ detail: "MCP attach failed" });
+          }
           if (self.mcpAttachConflicts > 0) {
             self.mcpAttachConflicts -= 1;
             return yield* new DimRpcError({
@@ -443,6 +456,36 @@ class FakeDim {
             titleSource: "manual",
             revision: 1,
           };
+        case "session.host_config.get":
+          if (self.hostConfigGetNever) return yield* Effect.never;
+          return {
+            version: self.hostConfigVersion,
+            appendSystemPrompt: self.hostConfigChangedElsewhere
+              ? "someone else's prompt"
+              : self.hostConfigAppend,
+          };
+        case "session.host_config.update": {
+          const previous = params["previousAppendSystemPrompt"];
+          if (typeof previous === "string" && previous !== self.hostConfigAppend) {
+            return yield* new DimRpcError({
+              method,
+              code: -32602,
+              appError: "invalid_params",
+              detail: "previousAppendSystemPrompt does not match",
+            });
+          }
+          if (params["expectedVersion"] !== self.hostConfigVersion) {
+            return yield* new DimRpcError({
+              method,
+              code: -32000,
+              appError: "host_config_conflict",
+              detail: "host configuration version conflict",
+            });
+          }
+          self.hostConfigAppend = String(params["appendSystemPrompt"] ?? "");
+          self.hostConfigVersion += 1;
+          return { version: self.hostConfigVersion, appendSystemPrompt: self.hostConfigAppend };
+        }
         default:
           return {};
       }
@@ -462,10 +505,14 @@ const openHarness = (input?: {
   readonly initialNativeThreadId?: string;
   readonly continuations?: Array<ProviderContinuationRequests.ProviderContinuationRequest>;
   readonly features?: ReadonlyArray<string>;
+  readonly hostConfigAppend?: string;
+  readonly hostConfigVersion?: number;
 }) =>
   Effect.gen(function* () {
     const fake = yield* makeFakeDim;
     if (input?.features !== undefined) fake.features = [...input.features];
+    if (input?.hostConfigAppend !== undefined) fake.hostConfigAppend = input.hostConfigAppend;
+    if (input?.hostConfigVersion !== undefined) fake.hostConfigVersion = input.hostConfigVersion;
     const continuations = input?.continuations;
     const adapter = yield* makeDimAdapter({
       instanceId: INSTANCE_ID,
@@ -2563,6 +2610,284 @@ describe("DimAdapter import", () => {
   );
 });
 
+describe("DimAdapter host instructions", () => {
+  const offerT3Mcp = (options?: {
+    readonly subagent?: boolean;
+    readonly capabilities?: ReadonlyArray<string>;
+  }) =>
+    Effect.gen(function* () {
+      const mcp = yield* McpProviderSessions.McpProviderSessions;
+      yield* mcp.set({
+        environmentId: EnvironmentId.make("env-test"),
+        threadId: THREAD_ID,
+        providerSessionId: PROVIDER_SESSION_ID,
+        providerInstanceId: INSTANCE_ID,
+        endpoint: "http://127.0.0.1:1234/mcp",
+        authorizationHeader: "Bearer test",
+        browserToolsAvailable: true,
+        capabilities: new Set(options?.capabilities ?? ["orchestration", "preview", "device"]),
+        ...(options?.subagent === true ? { subagent: true } : {}),
+      });
+    });
+
+  const ensureExistingThread = (
+    runtime: ProviderAdapter.ProviderAdapterSessionRuntime,
+    providerThread: OrchestrationV2ProviderThread,
+  ) =>
+    runtime.ensureThread({
+      threadId: THREAD_ID,
+      modelSelection: modelSelection(),
+      runtimePolicy: runtimePolicy("full-access"),
+      existingProviderThread: providerThread,
+    });
+
+  const withHostConfig = (harness: { readonly fake: FakeDim }) =>
+    Effect.sync(() => void harness.fake.features.push("session.host_config.update.instructions"));
+
+  it.effect("adds T3's tool guidance to a new session once its MCP server mounts", () =>
+    Effect.gen(function* () {
+      yield* offerT3Mcp();
+      const harness = yield* openHarness();
+      yield* withHostConfig(harness);
+      yield* ensureThread(harness.runtime);
+
+      const baseline = String(harness.fake.requestsOf("session.create")[0]!["appendSystemPrompt"]);
+      assert.include(baseline, "<runtime_info>");
+      assert.notInclude(baseline, "T3 Code orchestration");
+      assert.notInclude(baseline, "pull_request_linking");
+      assert.isDefined(dimInstructionsWrittenByT3(baseline));
+
+      const update = harness.fake.requestsOf("session.host_config.update")[0]!;
+      const instructions = String(update["appendSystemPrompt"]);
+      assert.include(instructions, "## T3 Code orchestration");
+      assert.include(instructions, "## T3 Code browser");
+      assert.include(instructions, "## T3 Code devices");
+      assert.include(instructions, "pull_request_linking");
+      assert.strictEqual(update["previousAppendSystemPrompt"], baseline);
+      assert.isDefined(dimInstructionsWrittenByT3(instructions));
+    }).pipe(Effect.scoped, Effect.provide(layers)),
+  );
+
+  it.effect("drops each section whose permission is off", () =>
+    Effect.gen(function* () {
+      yield* offerT3Mcp({ capabilities: ["orchestration"] });
+      const harness = yield* openHarness();
+      yield* withHostConfig(harness);
+      yield* ensureThread(harness.runtime);
+
+      const instructions = String(
+        harness.fake.requestsOf("session.host_config.update")[0]!["appendSystemPrompt"],
+      );
+      assert.include(instructions, "## T3 Code orchestration");
+      assert.notInclude(instructions, "## T3 Code browser");
+      assert.notInclude(instructions, "## T3 Code devices");
+    }).pipe(Effect.scoped, Effect.provide(layers)),
+  );
+
+  it.effect("keeps the creation-time block when the MCP binding fails", () =>
+    Effect.gen(function* () {
+      yield* offerT3Mcp();
+      const harness = yield* openHarness();
+      yield* withHostConfig(harness);
+      harness.fake.failMcpAttach = true;
+      yield* ensureThread(harness.runtime);
+
+      const baseline = String(harness.fake.requestsOf("session.create")[0]!["appendSystemPrompt"]);
+      assert.include(baseline, "<runtime_info>");
+      assert.notInclude(baseline, "T3 Code orchestration");
+      assert.lengthOf(harness.fake.requestsOf("session.host_config.get"), 0);
+      assert.lengthOf(harness.fake.requestsOf("session.host_config.update"), 0);
+    }).pipe(Effect.scoped, Effect.provide(layers)),
+  );
+
+  it.effect("does not write instructions into an imported session", () =>
+    Effect.gen(function* () {
+      yield* offerT3Mcp();
+      const harness = yield* openHarness({ initialNativeThreadId: SESSION_ID });
+      yield* withHostConfig(harness);
+      yield* ensureThread(harness.runtime);
+
+      assert.lengthOf(harness.fake.requestsOf("session.create"), 0);
+      assert.lengthOf(harness.fake.requestsOf("session.host_config.update"), 0);
+    }).pipe(Effect.scoped, Effect.provide(layers)),
+  );
+
+  it.effect("updates T3's own instructions when a reopened session lost browser access", () =>
+    Effect.gen(function* () {
+      yield* offerT3Mcp();
+      const first = yield* openHarness();
+      yield* withHostConfig(first);
+      yield* ensureThread(first.runtime);
+      const full = first.fake.hostConfigAppend;
+      assert.include(full, "## T3 Code browser");
+      assert.isDefined(dimInstructionsWrittenByT3(full));
+
+      yield* offerT3Mcp({ capabilities: ["orchestration"] });
+      const second = yield* openHarness({
+        initialNativeThreadId: SESSION_ID,
+        hostConfigAppend: full,
+        hostConfigVersion: first.fake.hostConfigVersion,
+      });
+      yield* withHostConfig(second);
+      yield* ensureThread(second.runtime);
+
+      const instructions = String(
+        second.fake.requestsOf("session.host_config.update")[0]!["appendSystemPrompt"],
+      );
+      assert.include(instructions, "## T3 Code orchestration");
+      assert.notInclude(instructions, "## T3 Code browser");
+      assert.notInclude(instructions, "## T3 Code devices");
+      assert.isDefined(dimInstructionsWrittenByT3(instructions));
+    }).pipe(Effect.scoped, Effect.provide(layers)),
+  );
+
+  it.effect("removes T3's sections when a reopened session cannot mount its tools", () =>
+    Effect.gen(function* () {
+      yield* offerT3Mcp();
+      const first = yield* openHarness();
+      yield* withHostConfig(first);
+      yield* ensureThread(first.runtime);
+      const full = first.fake.hostConfigAppend;
+
+      const second = yield* openHarness({
+        initialNativeThreadId: SESSION_ID,
+        hostConfigAppend: full,
+        hostConfigVersion: first.fake.hostConfigVersion,
+      });
+      yield* withHostConfig(second);
+      second.fake.failMcpAttach = true;
+      yield* ensureThread(second.runtime);
+
+      const instructions = String(
+        second.fake.requestsOf("session.host_config.update")[0]!["appendSystemPrompt"],
+      );
+      assert.include(instructions, "<runtime_info>");
+      assert.notInclude(instructions, "T3 Code orchestration");
+      assert.notInclude(instructions, "pull_request_linking");
+      assert.isDefined(dimInstructionsWrittenByT3(instructions));
+    }).pipe(Effect.scoped, Effect.provide(layers)),
+  );
+
+  it.effect("leaves another client's append prompt alone", () =>
+    Effect.gen(function* () {
+      yield* offerT3Mcp();
+      const harness = yield* openHarness({
+        initialNativeThreadId: SESSION_ID,
+        hostConfigAppend: "another client's prompt",
+        hostConfigVersion: 3,
+      });
+      yield* withHostConfig(harness);
+      yield* ensureThread(harness.runtime);
+
+      assert.lengthOf(harness.fake.requestsOf("session.host_config.get"), 1);
+      assert.lengthOf(harness.fake.requestsOf("session.host_config.update"), 0);
+    }).pipe(Effect.scoped, Effect.provide(layers)),
+  );
+
+  it.effect("does not tell a delegated child it can watch pull requests", () =>
+    Effect.gen(function* () {
+      yield* offerT3Mcp({ subagent: true });
+      const harness = yield* openHarness();
+      yield* withHostConfig(harness);
+      yield* ensureThread(harness.runtime);
+
+      const instructions = String(
+        harness.fake.requestsOf("session.host_config.update")[0]!["appendSystemPrompt"],
+      );
+      assert.include(instructions, "## T3 Code orchestration");
+      assert.notInclude(instructions, "watch_pull_request");
+      assert.notInclude(instructions, "<pull_request_linking>");
+    }).pipe(Effect.scoped, Effect.provide(layers)),
+  );
+
+  it.effect("does not hold the first message on a silent host config read", () =>
+    Effect.gen(function* () {
+      yield* offerT3Mcp();
+      const harness = yield* openHarness();
+      yield* withHostConfig(harness);
+      harness.fake.hostConfigGetNever = true;
+
+      const pending = yield* Effect.forkChild(ensureThread(harness.runtime));
+      yield* TestClock.adjust("1 second");
+      const thread = yield* Fiber.join(pending);
+      yield* harness.runtime.startTurn(turnInput(thread));
+
+      assert.isAtLeast(harness.fake.requestsOf("session.submit").length, 1);
+    }).pipe(Effect.scoped, Effect.provide(layers)),
+  );
+
+  it.effect("leaves a daemon without host config updates on the creation-time block", () =>
+    Effect.gen(function* () {
+      yield* offerT3Mcp();
+      const harness = yield* openHarness();
+      yield* ensureThread(harness.runtime);
+
+      const baseline = String(harness.fake.requestsOf("session.create")[0]!["appendSystemPrompt"]);
+      assert.include(baseline, "<runtime_info>");
+      assert.lengthOf(harness.fake.requestsOf("session.host_config.update"), 0);
+    }).pipe(Effect.scoped, Effect.provide(layers)),
+  );
+
+  it.effect("leaves a session alone after anyone edits inside T3's text", () =>
+    Effect.gen(function* () {
+      yield* offerT3Mcp();
+      const first = yield* openHarness();
+      yield* withHostConfig(first);
+      yield* ensureThread(first.runtime);
+      const edited = first.fake.hostConfigAppend.replace(
+        "</pull_request_linking>",
+        "MYNOTE: wait for review.\n</pull_request_linking>",
+      );
+      assert.notStrictEqual(edited, first.fake.hostConfigAppend);
+      assert.isUndefined(dimInstructionsWrittenByT3(edited));
+
+      const second = yield* openHarness({
+        initialNativeThreadId: SESSION_ID,
+        hostConfigAppend: edited,
+        hostConfigVersion: first.fake.hostConfigVersion + 1,
+      });
+      yield* withHostConfig(second);
+      yield* ensureThread(second.runtime);
+
+      assert.lengthOf(second.fake.requestsOf("session.host_config.update"), 0);
+      assert.strictEqual(second.fake.hostConfigAppend, edited);
+    }).pipe(Effect.scoped, Effect.provide(layers)),
+  );
+
+  it.effect("sends no config request on a turn that changes nothing", () =>
+    Effect.gen(function* () {
+      yield* offerT3Mcp();
+      const harness = yield* openHarness();
+      yield* withHostConfig(harness);
+      const thread = yield* ensureThread(harness.runtime);
+      assert.lengthOf(harness.fake.requestsOf("session.host_config.get"), 1);
+      assert.lengthOf(harness.fake.requestsOf("session.host_config.update"), 1);
+
+      yield* ensureExistingThread(harness.runtime, thread);
+      assert.lengthOf(harness.fake.requestsOf("session.host_config.get"), 1);
+      assert.lengthOf(harness.fake.requestsOf("session.host_config.update"), 1);
+    }).pipe(Effect.scoped, Effect.provide(layers)),
+  );
+});
+
+describe("DimAdapter instruction ownership", () => {
+  it("accepts only T3's text with an intact trailing stamp", () => {
+    const baseline = dimSessionInstructions({
+      runtimePolicy: runtimePolicy("full-access"),
+      agentFeedback: "off",
+      mcp: undefined,
+    });
+    assert.isDefined(dimInstructionsWrittenByT3(baseline));
+    assert.isUndefined(dimInstructionsWrittenByT3(`${baseline}\n\nKeep the answer short.`));
+    assert.isUndefined(dimInstructionsWrittenByT3(`${baseline}\n`));
+    assert.isUndefined(
+      dimInstructionsWrittenByT3(baseline.replace("through the Dim harness", "through Dim")),
+    );
+    assert.isUndefined(dimInstructionsWrittenByT3("Keep the answer short."));
+    assert.isUndefined(dimInstructionsWrittenByT3(""));
+  });
+});
+
 describe("DimAdapter T3 MCP binding", () => {
   const offerT3Mcp = Effect.gen(function* () {
     const mcp = yield* McpProviderSessions.McpProviderSessions;
@@ -2835,6 +3160,59 @@ describe("DimAdapter fork", () => {
       ]);
     }).pipe(Effect.scoped, Effect.provide(layers)),
   );
+
+  it.effect("matches the forked session's instructions to the target thread", () =>
+    Effect.gen(function* () {
+      const mcp = yield* McpProviderSessions.McpProviderSessions;
+      const config = {
+        environmentId: EnvironmentId.make("env-test"),
+        providerSessionId: PROVIDER_SESSION_ID,
+        providerInstanceId: INSTANCE_ID,
+        endpoint: "http://127.0.0.1:1234/mcp",
+        authorizationHeader: "Bearer test",
+        browserToolsAvailable: true,
+      };
+      yield* mcp.set({
+        ...config,
+        threadId: THREAD_ID,
+        capabilities: new Set(["orchestration", "preview", "device"]),
+      });
+      const harness = yield* openHarness();
+      harness.fake.features.push("session.host_config.update.instructions");
+      const thread = yield* ensureThread(harness.runtime);
+      const full = harness.fake.hostConfigAppend;
+      assert.include(full, "## T3 Code browser");
+
+      yield* mcp.set({
+        ...config,
+        threadId: ThreadId.make("thread-forked"),
+        capabilities: new Set(["orchestration"]),
+      });
+      harness.fake.historyEvents = [
+        {
+          id: "e18",
+          sequence: 18,
+          create_at: 18,
+          type: "turn",
+          name: "end",
+          data: { turn_id: "turn-b", status: "completed", reason: "end_turn" },
+        },
+      ];
+      yield* harness.runtime.forkThread({
+        sourceProviderThread: thread,
+        targetThreadId: ThreadId.make("thread-forked"),
+        runtimePolicy: runtimePolicy("full-access"),
+      });
+
+      const update = harness.fake.requestsOf("session.host_config.update")[1]!;
+      assert.strictEqual(update["sessionId"], harness.fake.forkSessionId);
+      const instructions = String(update["appendSystemPrompt"]);
+      assert.include(instructions, "## T3 Code orchestration");
+      assert.notInclude(instructions, "## T3 Code browser");
+      assert.notInclude(instructions, "## T3 Code devices");
+      assert.strictEqual(update["previousAppendSystemPrompt"], full);
+    }).pipe(Effect.scoped, Effect.provide(layers)),
+  );
 });
 
 describe("DimAdapter rollback", () => {
@@ -2962,6 +3340,46 @@ describe("DimAdapter rollback", () => {
       assert.deepEqual(harness.fake.requestsOf("session.fork"), [{ sessionId: SESSION_ID, at: 0 }]);
       assert.deepEqual(snapshot.messages, []);
       assert.isNull(snapshot.providerThread.nativeConversationHeadRef);
+    }).pipe(Effect.scoped, Effect.provide(layers)),
+  );
+
+  it.effect("restores T3's sections when rolling back to the thread start", () =>
+    Effect.gen(function* () {
+      const mcp = yield* McpProviderSessions.McpProviderSessions;
+      yield* mcp.set({
+        environmentId: EnvironmentId.make("env-test"),
+        threadId: THREAD_ID,
+        providerSessionId: PROVIDER_SESSION_ID,
+        providerInstanceId: INSTANCE_ID,
+        endpoint: "http://127.0.0.1:1234/mcp",
+        authorizationHeader: "Bearer test",
+        browserToolsAvailable: true,
+        capabilities: new Set(["orchestration", "preview", "device"]),
+      });
+      const harness = yield* openHarness();
+      harness.fake.features.push("session.host_config.update.instructions");
+      const thread = yield* ensureThread(harness.runtime);
+      const baseline = String(harness.fake.requestsOf("session.create")[0]!["appendSystemPrompt"]);
+      // A fork at 0 comes back holding the creation-time block.
+      harness.fake.hostConfigAppend = baseline;
+      harness.fake.hostConfigVersion = 0;
+      harness.fake.historyEvents = [turnEndEvent(8, "turn-a")];
+      yield* harness.runtime.rollbackThread({
+        providerThread: thread,
+        target: {
+          type: "thread_start",
+          checkpointId: CheckpointId.make("checkpoint-0"),
+          appRunOrdinal: 0,
+        },
+        providerThreadTurns: [],
+      });
+
+      const update = harness.fake.requestsOf("session.host_config.update")[1]!;
+      assert.strictEqual(update["sessionId"], harness.fake.forkSessionId);
+      assert.strictEqual(update["previousAppendSystemPrompt"], baseline);
+      const instructions = String(update["appendSystemPrompt"]);
+      assert.include(instructions, "## T3 Code browser");
+      assert.include(instructions, "## T3 Code devices");
     }).pipe(Effect.scoped, Effect.provide(layers)),
   );
 

@@ -99,6 +99,7 @@ import {
 } from "./protocol.ts";
 import type { McpProviderSessionConfig } from "@t3tools/provider-core/server/mcpSession";
 import type { DimDaemonError, DimDaemonFailure } from "./daemon.ts";
+import { dimInstructionsWrittenByT3, dimSessionInstructions } from "./instructions.ts";
 import { dimMcpBindingId } from "./mcpBinding.ts";
 import { dimSkillMentionText, hasDimSkillMention } from "./prompts.ts";
 import {
@@ -216,6 +217,7 @@ const DIM_MCP_LEASE_RENEW = "15 seconds";
 const DIM_MCP_ATTACH_TIMEOUT = "5 seconds";
 const DIM_CONTEXT_USAGE_TIMEOUT = "2 seconds";
 const DIM_CAPABILITY_PROBE_TIMEOUT = "2 seconds";
+const DIM_INSTRUCTIONS_TIMEOUT = "1 second";
 const DIM_STEER_TIMEOUT = "10 seconds";
 const DIM_SKILLS_TIMEOUT = "3 seconds";
 const DIM_APPROVAL_METHODS_TIMEOUT = "2 seconds";
@@ -596,6 +598,10 @@ export const makeDimAdapter = Effect.fn("DimAdapter.make")(function* (options: D
       let mcpBindingId: string | null = null;
       let mcpAttachedFor: string | null = null;
       let mcpRenew: Fiber.Fiber<void, never> | null = null;
+      /** What this connection last confirmed, or wrote, as the session's append prompt. */
+      let instructionsKnown: { readonly sessionId: string; readonly text: string | null } | null =
+        null;
+      let lastRuntimePolicy = input.runtimePolicy;
       let pendingImport: string | null | undefined = input.initialNativeThreadId;
       const pendingApprovals = new Map<string, PendingApproval>();
       const pendingQuestions = new Map<string, PendingQuestion>();
@@ -2250,9 +2256,9 @@ export const makeDimAdapter = Effect.fn("DimAdapter.make")(function* (options: D
         threadId: ThreadId,
         sessionId: string,
       ) {
-        if (mcpAttachedFor === sessionId) return;
+        if (mcpAttachedFor === sessionId) return true;
         const bindingId = dimMcpBindingId(threadId);
-        if (!(yield* bindMcp(threadId, sessionId, bindingId))) return;
+        if (!(yield* bindMcp(threadId, sessionId, bindingId))) return false;
         mcpBindingId = bindingId;
         mcpAttachedFor = sessionId;
         if (mcpRenew !== null) yield* Fiber.interrupt(mcpRenew);
@@ -2271,6 +2277,7 @@ export const makeDimAdapter = Effect.fn("DimAdapter.make")(function* (options: D
             }
           }),
         ).pipe(Effect.forkIn(scope));
+        return true;
       });
 
       const detachMcp = Effect.gen(function* () {
@@ -2287,6 +2294,55 @@ export const makeDimAdapter = Effect.fn("DimAdapter.make")(function* (options: D
           .pipe(Effect.ignore);
         mcpAttachedFor = null;
       });
+
+      const reconcileSessionInstructions = Effect.fn("DimAdapter.reconcileSessionInstructions")(
+        function* (
+          threadId: ThreadId,
+          sessionId: string,
+          runtimePolicy: ProviderAdapter.ProviderAdapterRuntimePolicy,
+          mounted: boolean,
+        ) {
+          if (
+            connection.hello.features?.includes("session.host_config.update.instructions") !== true
+          ) {
+            return;
+          }
+          // Someone else's text stays theirs for this connection; no read, no write.
+          if (instructionsKnown?.sessionId === sessionId && instructionsKnown.text === null) return;
+          const mcp = mounted
+            ? yield* mcpSessions.read(threadId).pipe(Effect.orElseSucceed(() => undefined))
+            : undefined;
+          const agentFeedback =
+            mcp === undefined
+              ? ("off" as const)
+              : yield* host.settings.get.pipe(
+                  Effect.map((settings) => settings.agentFeedback.mode),
+                  Effect.orElseSucceed(() => "off" as const),
+                );
+          const wanted = dimSessionInstructions({ runtimePolicy, agentFeedback, mcp });
+          // Turns that change nothing send no config request at all.
+          if (instructionsKnown?.sessionId === sessionId && instructionsKnown.text === wanted) {
+            return;
+          }
+          const current = yield* connection.request("session.host_config.get", { sessionId });
+          const version = recordNumber(current, "version");
+          const currentAppend = recordString(current, "appendSystemPrompt") ?? "";
+          // Another client's text, an imported session, or one made before T3 stamped its own.
+          if (version === undefined || dimInstructionsWrittenByT3(currentAppend) === undefined) {
+            instructionsKnown = { sessionId, text: null };
+            return;
+          }
+          if (currentAppend !== wanted) {
+            yield* connection.request("session.host_config.update", {
+              sessionId,
+              expectedVersion: version,
+              appendSystemPrompt: wanted,
+              previousAppendSystemPrompt: currentAppend,
+            });
+          }
+          instructionsKnown = { sessionId, text: wanted };
+        },
+      );
 
       yield* Effect.addFinalizer(() =>
         Effect.gen(function* () {
@@ -2408,12 +2464,23 @@ export const makeDimAdapter = Effect.fn("DimAdapter.make")(function* (options: D
         const importId = resumeId === null ? (pendingImport ?? null) : null;
         const wantedSessionId = resumeId ?? importId;
         if (wantedSessionId !== null) {
+          lastRuntimePolicy = threadInput.runtimePolicy;
           if (threadState?.sessionId === wantedSessionId) {
             threadState.providerThread = {
               ...threadState.providerThread,
               providerSessionId: input.providerSessionId,
             };
             yield* ensurePreset(dimPreset(threadInput.runtimePolicy));
+            // A permission change rotates the credential and the sections it allows, mid-thread.
+            const mounted = yield* attachMcp(threadInput.threadId, wantedSessionId).pipe(
+              Effect.orElseSucceed(() => false),
+            );
+            yield* reconcileSessionInstructions(
+              threadInput.threadId,
+              wantedSessionId,
+              threadInput.runtimePolicy,
+              mounted,
+            ).pipe(Effect.timeoutOption(DIM_INSTRUCTIONS_TIMEOUT), Effect.ignore);
             yield* restorePendingQuestions(wantedSessionId);
             return threadState.providerThread;
           }
@@ -2470,12 +2537,26 @@ export const makeDimAdapter = Effect.fn("DimAdapter.make")(function* (options: D
             providerThread,
           });
           yield* updateSession("ready");
-          yield* attachMcp(threadInput.threadId, wantedSessionId).pipe(Effect.ignore);
+          const mounted = yield* attachMcp(threadInput.threadId, wantedSessionId).pipe(
+            Effect.orElseSucceed(() => false),
+          );
+          yield* reconcileSessionInstructions(
+            threadInput.threadId,
+            wantedSessionId,
+            threadInput.runtimePolicy,
+            mounted,
+          ).pipe(Effect.timeoutOption(DIM_INSTRUCTIONS_TIMEOUT), Effect.ignore);
           yield* restorePendingQuestions(wantedSessionId);
           return providerThread;
         }
 
         const wanted = dimSelection(threadInput.modelSelection);
+        lastRuntimePolicy = threadInput.runtimePolicy;
+        const baselineInstructions = dimSessionInstructions({
+          runtimePolicy: threadInput.runtimePolicy,
+          agentFeedback: "off",
+          mcp: undefined,
+        });
         const created = yield* decodeCreate(
           yield* connection.request("session.create", {
             cwd: sessionEntity.cwd,
@@ -2490,9 +2571,12 @@ export const makeDimAdapter = Effect.fn("DimAdapter.make")(function* (options: D
             },
             interactive: true,
             origin: "client",
+            appendSystemPrompt: baselineInstructions,
           }),
         );
         yield* connection.request("session.attach", { sessionId: created.sessionId });
+        // The daemon stored exactly this at version 0; only a change needs a config request.
+        instructionsKnown = { sessionId: created.sessionId, text: baselineInstructions };
         const createdAt = yield* DateTime.now;
         const providerThread: OrchestrationV2ProviderThread =
           existing !== undefined
@@ -2540,7 +2624,15 @@ export const makeDimAdapter = Effect.fn("DimAdapter.make")(function* (options: D
         appliedPreset = dimPreset(threadInput.runtimePolicy);
         yield* emit({ type: "provider_thread.updated", driver: DIM_PROVIDER, providerThread });
         yield* updateSession("ready");
-        yield* attachMcp(threadInput.threadId, created.sessionId).pipe(Effect.ignore);
+        const mounted = yield* attachMcp(threadInput.threadId, created.sessionId).pipe(
+          Effect.orElseSucceed(() => false),
+        );
+        yield* reconcileSessionInstructions(
+          threadInput.threadId,
+          created.sessionId,
+          threadInput.runtimePolicy,
+          mounted,
+        ).pipe(Effect.timeoutOption(DIM_INSTRUCTIONS_TIMEOUT), Effect.ignore);
         return providerThread;
       });
 
@@ -3224,6 +3316,7 @@ export const makeDimAdapter = Effect.fn("DimAdapter.make")(function* (options: D
             .request("session.detach", { sessionId: session.sessionId })
             .pipe(Effect.ignore);
           threadState = null;
+          instructionsKnown = null;
         }),
         readThreadSnapshot: Effect.fn("DimAdapter.readThreadSnapshot")(function* (
           snapshotInput: ProviderAdapter.ProviderAdapterReadThreadSnapshotInput,
@@ -3387,10 +3480,17 @@ export const makeDimAdapter = Effect.fn("DimAdapter.make")(function* (options: D
                 .pipe(Effect.ignore);
             }
             yield* detachMcp;
-            yield* attachMcp(
+            const mounted = yield* attachMcp(
               rollbackInput.providerThread.appThreadId ?? input.threadId,
               forkedSessionId,
-            ).pipe(Effect.ignore);
+            ).pipe(Effect.orElseSucceed(() => false));
+            // A fork at 0 starts from the creation-time block; put today's sections back.
+            yield* reconcileSessionInstructions(
+              rollbackInput.providerThread.appThreadId ?? input.threadId,
+              forkedSessionId,
+              lastRuntimePolicy,
+              mounted,
+            ).pipe(Effect.timeoutOption(DIM_INSTRUCTIONS_TIMEOUT), Effect.ignore);
             // The old session keeps its history in the daemon; this connection stops hosting it.
             yield* connection
               .request("session.detach", { sessionId: sourceNativeId })
@@ -3432,6 +3532,7 @@ export const makeDimAdapter = Effect.fn("DimAdapter.make")(function* (options: D
             if (activeTurn !== null) {
               return yield* protocolError("Cannot fork while a Dim turn is active");
             }
+            lastRuntimePolicy = forkInput.runtimePolicy ?? lastRuntimePolicy;
             const source = forkInput.sourceProviderThread;
             const sourceNativeId = source.nativeThreadRef?.nativeId;
             if (sourceNativeId === null || sourceNativeId === undefined) {
@@ -3529,7 +3630,16 @@ export const makeDimAdapter = Effect.fn("DimAdapter.make")(function* (options: D
               providerThread,
             });
             yield* updateSession("ready");
-            yield* attachMcp(forkInput.targetThreadId, forkedSessionId).pipe(Effect.ignore);
+            const mounted = yield* attachMcp(forkInput.targetThreadId, forkedSessionId).pipe(
+              Effect.orElseSucceed(() => false),
+            );
+            // The fork inherits the source's block; match it to the target thread's own tools.
+            yield* reconcileSessionInstructions(
+              forkInput.targetThreadId,
+              forkedSessionId,
+              forkInput.runtimePolicy ?? lastRuntimePolicy,
+              mounted,
+            ).pipe(Effect.timeoutOption(DIM_INSTRUCTIONS_TIMEOUT), Effect.ignore);
             // The fork borrowed the source session only to read and cut its history.
             if (attachedSource) {
               yield* connection
