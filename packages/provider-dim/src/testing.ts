@@ -52,13 +52,27 @@ export function decodeDimReplayTranscript(
 }
 
 /** Whether an actual value satisfies a recorded frame, with `<any>` standing for run-specific values. */
-export function dimReplayMatches(expected: unknown, actual: unknown): boolean {
+export function dimReplayMatches(
+  expected: unknown,
+  actual: unknown,
+  ignoredTopLevelKeys: ReadonlySet<string> = EMPTY_KEYS,
+): boolean {
+  return matchesReplayValue(expected, actual, ignoredTopLevelKeys);
+}
+
+const EMPTY_KEYS: ReadonlySet<string> = new Set();
+
+function matchesReplayValue(
+  expected: unknown,
+  actual: unknown,
+  ignoredTopLevelKeys: ReadonlySet<string>,
+): boolean {
   if (expected === DIM_REPLAY_ANY) return true;
   if (Array.isArray(expected)) {
     return (
       Array.isArray(actual) &&
       expected.length === actual.length &&
-      expected.every((entry, index) => dimReplayMatches(entry, actual[index]))
+      expected.every((entry, index) => matchesReplayValue(entry, actual[index], EMPTY_KEYS))
     );
   }
   if (typeof expected === "object" && expected !== null) {
@@ -66,9 +80,35 @@ export function dimReplayMatches(expected: unknown, actual: unknown): boolean {
     const expectedRecord = expected as Record<string, unknown>;
     const actualRecord = actual as Record<string, unknown>;
     const keys = new Set([...Object.keys(expectedRecord), ...Object.keys(actualRecord)]);
-    return [...keys].every((key) => dimReplayMatches(expectedRecord[key], actualRecord[key]));
+    return [...keys].every(
+      (key) =>
+        (ignoredTopLevelKeys.has(key) && !(key in expectedRecord)) ||
+        matchesReplayValue(expectedRecord[key], actualRecord[key], EMPTY_KEYS),
+    );
   }
   return Object.is(expected, actual);
+}
+
+/** A recording made before T3's instructions appended at session creation still matches. */
+const RECORDED_CREATE_INSTRUCTION_KEYS: ReadonlySet<string> = new Set(["appendSystemPrompt"]);
+
+/** The replay's strict request check, with only a recorded create's missing append prompt excused. */
+export function dimReplayRequestMatches(
+  method: string,
+  expectedParams: unknown,
+  actualParams: unknown,
+): boolean {
+  const actualInstruction =
+    typeof actualParams === "object" && actualParams !== null && !Array.isArray(actualParams)
+      ? (actualParams as Record<string, unknown>)["appendSystemPrompt"]
+      : undefined;
+  return dimReplayMatches(
+    expectedParams,
+    actualParams,
+    method === "session.create" && typeof actualInstruction === "string"
+      ? RECORDED_CREATE_INSTRUCTION_KEYS
+      : EMPTY_KEYS,
+  );
 }
 
 const RUN_SPECIFIC_KEYS = new Set(["submissionId", "cwd", "expectedCwd", "bindingId"]);
@@ -259,7 +299,7 @@ export const makeDimReplayConnectionFactory = Effect.fn("DimReplay.makeConnectio
           if (
             method === undefined ||
             request.method !== method ||
-            !dimReplayMatches(params, request.params)
+            !dimReplayRequestMatches(request.method, params, request.params)
           ) {
             failAll(
               new DimTransportError({
