@@ -20,7 +20,9 @@ import {
   isRuntimeModeAbove,
 } from "@t3tools/contracts/providerPolicy";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -209,12 +211,17 @@ const isProviderAdapterProtocolError = Schema.is(ProviderAdapter.ProviderAdapter
 const encodeJsonValue = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 
 const isDimRpcError = Schema.is(DimRpcError);
+const isDimTransportError = Schema.is(DimTransportError);
 const isDimAppError = (error: unknown, appError: string) =>
   isDimRpcError(error) && error.appError === appError;
+/** A request Dim never answered; unlike a refusal, it can still finish after the caller gave up. */
+const isDimTimeout = (error: unknown) =>
+  isDimTransportError(error) && error.detail.endsWith(" timed out");
 
 const STREAM_FLUSH_MS = 50;
 const DIM_MCP_LEASE_RENEW = "15 seconds";
-const DIM_MCP_ATTACH_TIMEOUT = "5 seconds";
+/** Attaching and waiting for the timeline share this budget; nothing waits past it. */
+const DIM_MCP_MOUNT_BUDGET = Duration.seconds(5);
 const DIM_CONTEXT_USAGE_TIMEOUT = "2 seconds";
 const DIM_CAPABILITY_PROBE_TIMEOUT = "2 seconds";
 const DIM_INSTRUCTIONS_TIMEOUT = "1 second";
@@ -597,10 +604,25 @@ export const makeDimAdapter = Effect.fn("DimAdapter.make")(function* (options: D
       let grantScopeRefused = false;
       let mcpBindingId: string | null = null;
       let mcpAttachedFor: string | null = null;
+      /** The credential the live binding was made with; a shared thread can get a new one. */
+      let mcpAuthorizationHeader: string | null = null;
+      /** The session's timeline is known to hold this binding's tools. */
+      let mcpAdoptedFor: string | null = null;
+      /** Attached, but no timeline event confirmed it; waiting again would slow every turn. */
+      let mcpUnconfirmedFor: string | null = null;
+      /** When this mount's budget started; a mount that spans turns cannot wait each turn. */
+      let mcpMountStartedAt: number | null = null;
+      let mcpAdoptionWait: {
+        readonly sessionId: string;
+        readonly bindingId: string;
+        readonly adopted: Deferred.Deferred<void>;
+      } | null = null;
       let mcpRenew: Fiber.Fiber<void, never> | null = null;
       /** What this connection last confirmed, or wrote, as the session's append prompt. */
       let instructionsKnown: { readonly sessionId: string; readonly text: string | null } | null =
         null;
+      /** A sync whose outcome stayed unknown; a silent daemon is not paid again every turn. */
+      let instructionsTried: { readonly sessionId: string; readonly wanted: string } | null = null;
       let lastRuntimePolicy = input.runtimePolicy;
       let pendingImport: string | null | undefined = input.initialNativeThreadId;
       const pendingApprovals = new Map<string, PendingApproval>();
@@ -2054,10 +2076,50 @@ export const makeDimAdapter = Effect.fn("DimAdapter.make")(function* (options: D
         }
       });
 
+      /**
+       * Dim writes the attached server's tools to the session's timeline only after attach returns,
+       * and every request folds that timeline; an attach alone does not say what the model sees.
+       */
+      const noteMcpAdoption = Effect.fn("DimAdapter.noteMcpAdoption")(function* (
+        event: DimSessionEvent,
+      ) {
+        if (event.event.type !== "context" || event.event.name !== "configured") return;
+        // T3 submits on `main`; another native branch's config says nothing about this turn.
+        if (event.branchId !== DIM_BRANCH) return;
+        if (mcpBindingId === null) return;
+        const tools = recordArray(event.event.data, "tools");
+        // A daemon without the identity feature projects no tool list; there is nothing to read.
+        if (tools === undefined) return;
+        const serverId = `temporary:${mcpBindingId}:t3`;
+        // T3 never named the binding before this mount, so another session's T3 tools cannot match.
+        const holdsBinding = tools.some((tool) => {
+          if (!isRecord(tool)) return false;
+          const mcp = recordField(tool, "mcp");
+          return isRecord(mcp) && recordString(mcp, "serverId") === serverId;
+        });
+        const wait = mcpAdoptionWait;
+        const ours = event.sessionId === mcpAttachedFor || event.sessionId === wait?.sessionId;
+        if (!holdsBinding) {
+          // A later config without this binding is the timeline saying its tools are gone.
+          if (mcpAdoptedFor === event.sessionId) mcpAdoptedFor = null;
+          return;
+        }
+        if (ours) {
+          mcpAdoptedFor = event.sessionId;
+          mcpUnconfirmedFor = null;
+        }
+        if (wait?.sessionId === event.sessionId && wait.bindingId === mcpBindingId) {
+          mcpAdoptionWait = null;
+          yield* Deferred.succeed(wait.adopted, void 0);
+        }
+      });
+
       const handleNotice = Effect.fn("DimAdapter.handleNotice")(function* (notice: DimNotice) {
         if (notice.method === "session.event") {
           const event = dimEvent(notice.params);
           if (event === null) return;
+          // Settle the adoption wait by its own session id, before the thread filter drops it.
+          yield* noteMcpAdoption(event);
           if (threadState !== null && event.sessionId !== threadState.sessionId) return;
           if (!rememberEvent(event.event.id)) return;
           yield* eventPermit.withPermits(1)(handleEvent(event));
@@ -2227,40 +2289,58 @@ export const makeDimAdapter = Effect.fn("DimAdapter.make")(function* (options: D
         threadId: ThreadId,
         sessionId: string,
         bindingId: string,
+        config: McpProviderSessionConfig,
       ) {
-        const config = yield* mcpSessions
-          .read(threadId)
-          .pipe(Effect.orElseSucceed(() => undefined));
-        if (config === undefined) return false;
-        const attach = () =>
-          connection.request(
+        // Every request of the mount spends the same budget, including a conflict's detach.
+        const remaining = Effect.fn("DimAdapter.mountRemaining")(function* () {
+          const startedAt = mcpMountStartedAt;
+          if (startedAt === null) return Duration.toMillis(DIM_MCP_MOUNT_BUDGET);
+          const now = yield* Clock.currentTimeMillis;
+          return Duration.toMillis(DIM_MCP_MOUNT_BUDGET) - Math.max(0, now - startedAt);
+        });
+        const attach = Effect.fn("DimAdapter.mountAttach")(function* (timeoutMs: number) {
+          return yield* connection.request(
             "session.mcp_temporary.attach",
             { sessionId, bindingId, servers: { t3: mcpServerConfig(config) } },
-            { timeout: DIM_MCP_ATTACH_TIMEOUT },
+            { timeout: Duration.millis(timeoutMs) },
           );
-        const attached = yield* attach().pipe(
+        });
+        const firstRemaining = yield* remaining();
+        if (firstRemaining <= 0) return "pending" as const;
+        const attached = yield* attach(firstRemaining).pipe(
           // An earlier T3 session of this thread left the binding live with another credential.
           Effect.catchIf(
             (error) => isDimAppError(error, "mcp_binding_conflict"),
             () =>
-              connection
-                .request("session.mcp_temporary.detach", { sessionId, bindingId })
-                .pipe(Effect.andThen(attach())),
+              Effect.gen(function* () {
+                const detachRemaining = yield* remaining();
+                if (detachRemaining <= 0) {
+                  return yield* new DimTransportError({ detail: "Dim mount budget spent" });
+                }
+                yield* connection.request(
+                  "session.mcp_temporary.detach",
+                  { sessionId, bindingId },
+                  { timeout: Duration.millis(detachRemaining) },
+                );
+                const attachRemaining = yield* remaining();
+                if (attachRemaining <= 0) {
+                  return yield* new DimTransportError({ detail: "Dim mount budget spent" });
+                }
+                return yield* attach(attachRemaining);
+              }),
           ),
           Effect.result,
         );
-        return attached._tag === "Success";
+        if (attached._tag === "Success") return "attached" as const;
+        // Dim may still finish an attach it never answered; a refusal will not finish on its own.
+        return isDimTimeout(attached.failure) ? ("pending" as const) : ("failed" as const);
       });
 
-      const attachMcp = Effect.fn("DimAdapter.attachMcp")(function* (
+      const startMcpRenew = Effect.fn("DimAdapter.startMcpRenew")(function* (
         threadId: ThreadId,
         sessionId: string,
+        bindingId: string,
       ) {
-        if (mcpAttachedFor === sessionId) return true;
-        const bindingId = dimMcpBindingId(threadId);
-        if (!(yield* bindMcp(threadId, sessionId, bindingId))) return false;
-        mcpBindingId = bindingId;
-        mcpAttachedFor = sessionId;
         if (mcpRenew !== null) yield* Fiber.interrupt(mcpRenew);
         mcpRenew = yield* Effect.forever(
           Effect.gen(function* () {
@@ -2273,11 +2353,111 @@ export const makeDimAdapter = Effect.fn("DimAdapter.make")(function* (options: D
               renewed._tag === "Failure" &&
               isDimAppError(renewed.failure, "mcp_binding_missing")
             ) {
-              yield* bindMcp(threadId, sessionId, bindingId);
+              const current = yield* mcpSessions
+                .read(threadId)
+                .pipe(Effect.orElseSucceed(() => undefined));
+              if (current === undefined) return;
+              // Drop the old adoption before Dim can write the new binding's confirmation.
+              mcpAdoptedFor = null;
+              mcpUnconfirmedFor = null;
+              mcpMountStartedAt = yield* Clock.currentTimeMillis;
+              const rebound = yield* bindMcp(threadId, sessionId, bindingId, current);
+              // A fresh binding reaches the timeline late; the next turn waits for it again.
+              if (rebound === "failed") {
+                mcpAttachedFor = null;
+                mcpAuthorizationHeader = null;
+                mcpMountStartedAt = null;
+              } else {
+                mcpAttachedFor = sessionId;
+                mcpAuthorizationHeader = current.authorizationHeader;
+              }
+              mcpUnconfirmedFor = rebound === "pending" ? sessionId : null;
             }
           }),
         ).pipe(Effect.forkIn(scope));
-        return true;
+      });
+
+      const attachMcp = Effect.fn("DimAdapter.attachMcp")(function* (
+        threadId: ThreadId,
+        sessionId: string,
+      ) {
+        const config = yield* mcpSessions
+          .read(threadId)
+          .pipe(Effect.orElseSucceed(() => undefined));
+        if (config === undefined) return false;
+        const bindingId = dimMcpBindingId(threadId);
+        mcpBindingId = bindingId;
+        const startedAt = yield* Clock.currentTimeMillis;
+        const unchanged =
+          mcpAttachedFor === sessionId && mcpAuthorizationHeader === config.authorizationHeader;
+        if (unchanged && mcpAdoptedFor === sessionId) return true;
+        // An attach that never confirmed stays unconfirmed; the timeline event settles it.
+        if (unchanged && mcpUnconfirmedFor === sessionId) return false;
+        // Only a daemon that names each tool's server can say its mounting reached the timeline.
+        const adopted =
+          connection.hello.features?.includes("session.mcp.identity") === true
+            ? yield* Deferred.make<void>()
+            : null;
+        // Install the wait before the attach can emit its config event.
+        if (adopted !== null) mcpAdoptionWait = { sessionId, bindingId, adopted };
+        if (!unchanged) {
+          // A new binding has not reached the timeline until a config event says so.
+          mcpAdoptedFor = null;
+          mcpUnconfirmedFor = null;
+          mcpMountStartedAt = startedAt;
+          const bound = yield* bindMcp(threadId, sessionId, bindingId, config);
+          if (bound === "failed") {
+            mcpAttachedFor = null;
+            mcpAuthorizationHeader = null;
+            mcpMountStartedAt = null;
+            if (mcpAdoptionWait?.adopted === adopted) mcpAdoptionWait = null;
+            if (mcpRenew !== null) {
+              yield* Fiber.interrupt(mcpRenew);
+              mcpRenew = null;
+            }
+            return false;
+          }
+          mcpAttachedFor = sessionId;
+          mcpAuthorizationHeader = config.authorizationHeader;
+          yield* startMcpRenew(threadId, sessionId, bindingId);
+          if (bound === "pending") {
+            // The daemon never answered; only the renew loop may retry, so later turns do not pay
+            // another attach timeout. A mount it still finishes shows up as a timeline event.
+            if (mcpAdoptionWait?.adopted === adopted) mcpAdoptionWait = null;
+            mcpUnconfirmedFor = sessionId;
+            return false;
+          }
+        }
+        // An older daemon settles nothing more; its successful attach is the whole answer.
+        if (adopted === null) {
+          mcpAdoptedFor = sessionId;
+          return true;
+        }
+        const elapsedMs = Math.max(
+          0,
+          (yield* Clock.currentTimeMillis) - (mcpMountStartedAt ?? startedAt),
+        );
+        const remainingMs = Duration.toMillis(DIM_MCP_MOUNT_BUDGET) - elapsedMs;
+        if (remainingMs <= 0) {
+          mcpUnconfirmedFor = sessionId;
+          return false;
+        }
+        const mounted = yield* Deferred.await(adopted).pipe(
+          Effect.timeoutOption(Duration.millis(remainingMs)),
+          Effect.map(Option.isSome),
+          Effect.ensuring(
+            Effect.sync(() => {
+              if (mcpAdoptionWait?.adopted === adopted) mcpAdoptionWait = null;
+            }),
+          ),
+        );
+        if (mounted) {
+          mcpAdoptedFor = sessionId;
+          mcpUnconfirmedFor = null;
+        } else {
+          mcpUnconfirmedFor = sessionId;
+        }
+        return mounted;
       });
 
       const detachMcp = Effect.gen(function* () {
@@ -2285,6 +2465,10 @@ export const makeDimAdapter = Effect.fn("DimAdapter.make")(function* (options: D
           yield* Fiber.interrupt(mcpRenew);
           mcpRenew = null;
         }
+        mcpAdoptedFor = null;
+        mcpUnconfirmedFor = null;
+        mcpMountStartedAt = null;
+        mcpAdoptionWait = null;
         if (mcpBindingId === null || mcpAttachedFor === null) return;
         yield* connection
           .request("session.mcp_temporary.detach", {
@@ -2293,6 +2477,7 @@ export const makeDimAdapter = Effect.fn("DimAdapter.make")(function* (options: D
           })
           .pipe(Effect.ignore);
         mcpAttachedFor = null;
+        mcpAuthorizationHeader = null;
       });
 
       const reconcileSessionInstructions = Effect.fn("DimAdapter.reconcileSessionInstructions")(
@@ -2324,6 +2509,11 @@ export const makeDimAdapter = Effect.fn("DimAdapter.make")(function* (options: D
           if (instructionsKnown?.sessionId === sessionId && instructionsKnown.text === wanted) {
             return;
           }
+          // A read that timed out or failed is not retried until the sections themselves change.
+          if (instructionsTried?.sessionId === sessionId && instructionsTried.wanted === wanted) {
+            return;
+          }
+          instructionsTried = { sessionId, wanted };
           const current = yield* connection.request("session.host_config.get", { sessionId });
           const version = recordNumber(current, "version");
           const currentAppend = recordString(current, "appendSystemPrompt") ?? "";
@@ -2457,6 +2647,8 @@ export const makeDimAdapter = Effect.fn("DimAdapter.make")(function* (options: D
         if (activeTurn !== null) {
           return yield* protocolError("Cannot register a Dim thread while a turn is active");
         }
+        // A new registration is a fresh chance for a sync whose last read went silent.
+        instructionsTried = null;
         const existing = threadInput.forceNewNativeThread
           ? undefined
           : threadInput.existingProviderThread;
@@ -2922,6 +3114,17 @@ export const makeDimAdapter = Effect.fn("DimAdapter.make")(function* (options: D
           // A wider stored preset must be narrowed before this turn's first tool call.
           yield* ensurePreset(dimPreset(turnInput.runtimePolicy)).pipe(Effect.mapError(turnError));
           yield* applySelection(turnInput.modelSelection).pipe(Effect.mapError(turnError));
+          // A live session can outlive the credential and permissions it was bound with, and an
+          // attach can return before the tools reach the model's view; settle both first.
+          const mounted = yield* attachMcp(turnInput.threadId, session.sessionId).pipe(
+            Effect.orElseSucceed(() => false),
+          );
+          yield* reconcileSessionInstructions(
+            turnInput.threadId,
+            session.sessionId,
+            turnInput.runtimePolicy,
+            mounted,
+          ).pipe(Effect.timeoutOption(DIM_INSTRUCTIONS_TIMEOUT), Effect.ignore);
           // This turn would queue behind a held wake that its run could then never show.
           if (pendingWake !== null) yield* dropWakeQuietly(pendingWake, "T3 started another turn");
           const turn = yield* installTurn(turnInput, session, false);
@@ -3317,6 +3520,7 @@ export const makeDimAdapter = Effect.fn("DimAdapter.make")(function* (options: D
             .pipe(Effect.ignore);
           threadState = null;
           instructionsKnown = null;
+          instructionsTried = null;
         }),
         readThreadSnapshot: Effect.fn("DimAdapter.readThreadSnapshot")(function* (
           snapshotInput: ProviderAdapter.ProviderAdapterReadThreadSnapshotInput,
