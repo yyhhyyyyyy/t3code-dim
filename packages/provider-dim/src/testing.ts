@@ -175,6 +175,7 @@ export const recordDimConnection = Effect.fn("DimReplay.recordConnection")(funct
     hello: live.hello,
     request,
     notices: Stream.fromQueue(notices),
+    approvalResolved: () => undefined,
     closed: Deferred.await(closed),
   } satisfies DimConnection;
 });
@@ -353,6 +354,7 @@ export const makeDimReplayConnectionFactory = Effect.fn("DimReplay.makeConnectio
         hello: replayHello(hello),
         request: (method, params = {}, options) => enqueue(method, params, options?.timeout),
         notices: Stream.fromQueue(notices),
+        approvalResolved: () => undefined,
         closed: Deferred.await(closed),
       } satisfies DimConnection;
     });

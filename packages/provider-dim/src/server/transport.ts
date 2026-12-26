@@ -89,11 +89,15 @@ export interface DimConnection {
     options?: DimRequestOptions,
   ) => Effect.Effect<unknown, DimRpcError | DimTransportError>;
   readonly notices: Stream.Stream<DimNotice>;
+  /** The answer Dim already accepted for this approval on this connection, if any. */
+  readonly approvalResolved: (requestId: string) => "allow" | "deny" | undefined;
   /** Completes when the socket closes, for any reason. */
   readonly closed: Effect.Effect<void>;
 }
 
 const DEFAULT_REQUEST_TIMEOUT = Duration.seconds(30);
+// Sockets are read in order, so a resolved noticed here is true before its answer's reply resumes.
+const DIM_MAX_RESOLVED_APPROVALS = 256;
 const encodeJsonLine = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 const isDimTransportError = Schema.is(DimTransportError);
 const isDimRpcError = Schema.is(DimRpcError);
@@ -178,6 +182,7 @@ export const connectDim: (
   const pending = new Map<number, PendingRequest>();
   const notices = yield* Queue.unbounded<DimNotice, Cause.Done>();
   const closed = yield* Deferred.make<void>();
+  const resolvedApprovals = new Map<string, "allow" | "deny">();
   let nextId = 1;
   let buffer = "";
   let isClosed = false;
@@ -229,6 +234,18 @@ export const connectDim: (
       return;
     }
     if (method !== undefined) {
+      if (method === "approval.resolved") {
+        const params = frame["params"];
+        const requestId = isRecord(params) ? recordString(params, "requestId") : undefined;
+        const decision = isRecord(params) ? recordString(params, "decision") : undefined;
+        if (requestId !== undefined && (decision === "allow" || decision === "deny")) {
+          resolvedApprovals.set(requestId, decision);
+          if (resolvedApprovals.size > DIM_MAX_RESOLVED_APPROVALS) {
+            const oldest = resolvedApprovals.keys().next().value;
+            if (oldest !== undefined) resolvedApprovals.delete(oldest);
+          }
+        }
+      }
       Queue.offerUnsafe(notices, { method, params: frame["params"] });
     }
   };
@@ -315,6 +332,7 @@ export const connectDim: (
     hello,
     request,
     notices: Stream.fromQueue(notices),
+    approvalResolved: (requestId) => resolvedApprovals.get(requestId),
     closed: Deferred.await(closed),
   } satisfies DimConnection;
 });
