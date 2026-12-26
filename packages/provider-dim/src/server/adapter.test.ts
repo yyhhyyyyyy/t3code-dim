@@ -22,6 +22,7 @@ import * as DateTime from "effect/DateTime";
 import { assert, describe, it } from "@effect/vitest";
 import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
@@ -106,8 +107,14 @@ class FakeDim {
   failSubmit = false;
   failStop = false;
   failMcpAttach = false;
+  /** The MCP mount never answers; the daemon is still allowed to finish it later. */
+  mcpAttachNever = false;
+  /** Delays a successful attach, so the mount and adoption must share one budget. */
+  mcpAttachDelay: Duration.Input | null = null;
+  adoptMcpOnAttach = false;
   mcpAttachConflicts = 0;
   mcpRenewMissing = 0;
+  attachGate: Deferred.Deferred<void> | null = null;
   failModelUpdate = false;
   failPermissionUpdate = false;
   failFork = false;
@@ -200,12 +207,23 @@ class FakeDim {
     data: Record<string, unknown>,
     parentCallId: string | null = null,
   ): void {
+    this.pushSessionEvent(SESSION_ID, type, name, data, parentCallId);
+  }
+
+  pushSessionEvent(
+    sessionId: string,
+    type: string,
+    name: string,
+    data: Record<string, unknown>,
+    parentCallId: string | null = null,
+    branchId = "main",
+  ): void {
     const sequence = this.nextEvent++;
     this.push({
       method: "session.event",
       params: {
-        sessionId: SESSION_ID,
-        branchId: "main",
+        sessionId,
+        branchId,
         event: {
           id: `event-${sequence}`,
           sequence,
@@ -310,6 +328,8 @@ class FakeDim {
         case "session.mcp_temporary.detach":
           return {};
         case "session.mcp_temporary.attach":
+          if (self.mcpAttachNever) return yield* Effect.never;
+          if (self.mcpAttachDelay !== null) yield* Effect.sleep(self.mcpAttachDelay);
           if (self.failMcpAttach) {
             return yield* new DimTransportError({ detail: "MCP attach failed" });
           }
@@ -322,6 +342,23 @@ class FakeDim {
               detail: "Binding id already has different MCP configuration",
             });
           }
+          if (self.adoptMcpOnAttach) {
+            const sessionId = String(params["sessionId"]);
+            const bindingId = String(params["bindingId"]);
+            self.pushSessionEvent(sessionId, "context", "configured", {
+              tools: [
+                {
+                  name: "t3_thread_list",
+                  source: "mcp",
+                  mcp: {
+                    serverId: `temporary:${bindingId}:t3`,
+                    toolName: "t3_thread_list",
+                  },
+                },
+              ],
+            });
+          }
+          if (self.attachGate !== null) yield* Deferred.succeed(self.attachGate, undefined);
           return {};
         case "session.mcp_temporary.renew":
           if (self.mcpRenewMissing > 0) {
@@ -1848,6 +1885,7 @@ describe("DimAdapter host instructions", () => {
   const offerT3Mcp = (options?: {
     readonly subagent?: boolean;
     readonly capabilities?: ReadonlyArray<string>;
+    readonly authorizationHeader?: string;
   }) =>
     Effect.gen(function* () {
       const mcp = yield* McpProviderSessions.McpProviderSessions;
@@ -1857,7 +1895,7 @@ describe("DimAdapter host instructions", () => {
         providerSessionId: PROVIDER_SESSION_ID,
         providerInstanceId: INSTANCE_ID,
         endpoint: "http://127.0.0.1:1234/mcp",
-        authorizationHeader: "Bearer test",
+        authorizationHeader: options?.authorizationHeader ?? "Bearer test",
         browserToolsAvailable: true,
         capabilities: new Set(options?.capabilities ?? ["orchestration", "preview", "device"]),
         ...(options?.subagent === true ? { subagent: true } : {}),
@@ -2100,6 +2138,297 @@ describe("DimAdapter host instructions", () => {
       yield* ensureExistingThread(harness.runtime, thread);
       assert.lengthOf(harness.fake.requestsOf("session.host_config.get"), 1);
       assert.lengthOf(harness.fake.requestsOf("session.host_config.update"), 1);
+    }).pipe(Effect.scoped, Effect.provide(layers)),
+  );
+
+  it.effect("rebinds a rotated credential and drops what it no longer allows", () =>
+    Effect.gen(function* () {
+      yield* offerT3Mcp();
+      const harness = yield* openHarness();
+      yield* withHostConfig(harness);
+      const thread = yield* ensureThread(harness.runtime);
+      assert.lengthOf(harness.fake.requestsOf("session.mcp_temporary.attach"), 1);
+
+      yield* offerT3Mcp({ capabilities: ["orchestration"], authorizationHeader: "Bearer rotated" });
+      yield* ensureExistingThread(harness.runtime, thread);
+
+      const attaches = harness.fake.requestsOf("session.mcp_temporary.attach");
+      assert.lengthOf(attaches, 2);
+      assert.deepEqual(attaches[1]!["servers"], {
+        t3: {
+          type: "http",
+          url: "http://127.0.0.1:1234/mcp",
+          headers: { Authorization: "Bearer rotated" },
+        },
+      });
+      const instructions = String(harness.fake.hostConfigAppend);
+      assert.include(instructions, "## T3 Code orchestration");
+      assert.notInclude(instructions, "## T3 Code browser");
+      assert.notInclude(instructions, "## T3 Code devices");
+    }).pipe(Effect.scoped, Effect.provide(layers)),
+  );
+
+  it.effect("rebinds a rotated credential before a loaded session's next turn", () =>
+    Effect.gen(function* () {
+      yield* offerT3Mcp();
+      const harness = yield* openHarness();
+      yield* withHostConfig(harness);
+      const thread = yield* ensureThread(harness.runtime);
+
+      yield* offerT3Mcp({ capabilities: ["orchestration"], authorizationHeader: "Bearer rotated" });
+      yield* harness.runtime.startTurn(turnInput(thread));
+
+      const attaches = harness.fake.requestsOf("session.mcp_temporary.attach");
+      assert.lengthOf(attaches, 2);
+      assert.deepEqual(attaches[1]!["servers"], {
+        t3: {
+          type: "http",
+          url: "http://127.0.0.1:1234/mcp",
+          headers: { Authorization: "Bearer rotated" },
+        },
+      });
+      const methods = harness.fake.requests.map((entry) => entry.method);
+      assert.isBelow(
+        methods.lastIndexOf("session.host_config.update"),
+        methods.indexOf("session.submit"),
+      );
+      const instructions = String(harness.fake.hostConfigAppend);
+      assert.include(instructions, "## T3 Code orchestration");
+      assert.notInclude(instructions, "## T3 Code browser");
+      assert.notInclude(instructions, "## T3 Code devices");
+    }).pipe(Effect.scoped, Effect.provide(layers)),
+  );
+});
+
+describe("DimAdapter MCP mount adoption", () => {
+  const adoptionTools = () => [
+    {
+      name: "t3_thread_list",
+      source: "mcp",
+      mcp: { serverId: `temporary:${dimMcpBindingId(THREAD_ID)}:t3`, toolName: "t3_thread_list" },
+    },
+  ];
+  const adoptionFeatures = [
+    "session.create",
+    "session.submit",
+    "session.fork",
+    "session.mcp.identity",
+    "session.host_config.update.instructions",
+  ];
+  const offerT3Mcp = Effect.gen(function* () {
+    const mcp = yield* McpProviderSessions.McpProviderSessions;
+    yield* mcp.set({
+      environmentId: EnvironmentId.make("env-test"),
+      threadId: THREAD_ID,
+      providerSessionId: PROVIDER_SESSION_ID,
+      providerInstanceId: INSTANCE_ID,
+      endpoint: "http://127.0.0.1:1234/mcp",
+      authorizationHeader: "Bearer test",
+      browserToolsAvailable: true,
+      capabilities: new Set(["orchestration", "preview", "device"]),
+    });
+  });
+
+  it.effect("writes the tool sections only after the timeline lists the tools", () =>
+    Effect.gen(function* () {
+      yield* offerT3Mcp;
+      const harness = yield* openHarness({ features: adoptionFeatures });
+      const attached = yield* Deferred.make<void>();
+      harness.fake.attachGate = attached;
+
+      const pending = yield* Effect.forkChild(ensureThread(harness.runtime));
+      yield* Deferred.await(attached);
+      assert.lengthOf(harness.fake.requestsOf("session.host_config.update"), 0);
+
+      harness.fake.pushEvent("context", "configured", { tools: adoptionTools() });
+      const thread = yield* Fiber.join(pending);
+      assert.strictEqual(thread.nativeThreadRef?.nativeId, SESSION_ID);
+      const update = harness.fake.requestsOf("session.host_config.update")[0]!;
+      const instructions = String(update["appendSystemPrompt"]);
+      assert.include(instructions, "## T3 Code orchestration");
+      assert.include(instructions, "## T3 Code browser");
+      assert.include(instructions, "## T3 Code devices");
+    }).pipe(Effect.scoped, Effect.provide(layers)),
+  );
+
+  it.effect("keeps the creation-time block when the timeline never confirms the mount", () =>
+    Effect.gen(function* () {
+      yield* offerT3Mcp;
+      const harness = yield* openHarness({ features: adoptionFeatures });
+      const pending = yield* Effect.forkChild(ensureThread(harness.runtime));
+      yield* TestClock.adjust("5 seconds");
+      const thread = yield* Fiber.join(pending);
+
+      assert.lengthOf(harness.fake.requestsOf("session.host_config.update"), 0);
+      const creation = String(harness.fake.requestsOf("session.create")[0]!["appendSystemPrompt"]);
+      assert.notInclude(creation, "## T3 Code orchestration");
+
+      // The tools are not in the timeline; a later turn waits no more for a mount that is silent.
+      yield* harness.runtime.startTurn(turnInput(thread));
+      assert.lengthOf(harness.fake.requestsOf("session.submit"), 1);
+      assert.lengthOf(harness.fake.requestsOf("session.mcp_temporary.attach"), 1);
+      assert.lengthOf(harness.fake.requestsOf("session.host_config.get"), 0);
+    }).pipe(Effect.scoped, Effect.provide(layers)),
+  );
+
+  it.effect("retries a failed mount before the next turn's message", () =>
+    Effect.gen(function* () {
+      yield* offerT3Mcp;
+      const first = yield* openHarness({ features: adoptionFeatures });
+      first.fake.adoptMcpOnAttach = true;
+      yield* ensureThread(first.runtime);
+      const full = first.fake.hostConfigAppend;
+      assert.include(full, "## T3 Code orchestration");
+
+      const second = yield* openHarness({
+        features: adoptionFeatures,
+        initialNativeThreadId: SESSION_ID,
+        hostConfigAppend: full,
+        hostConfigVersion: first.fake.hostConfigVersion,
+      });
+      second.fake.failMcpAttach = true;
+      const thread = yield* ensureThread(second.runtime);
+      assert.lengthOf(second.fake.requestsOf("session.mcp_temporary.attach"), 1);
+      assert.notInclude(second.fake.hostConfigAppend, "## T3 Code orchestration");
+
+      second.fake.failMcpAttach = false;
+      second.fake.adoptMcpOnAttach = true;
+      yield* second.runtime.startTurn(turnInput(thread));
+
+      assert.lengthOf(second.fake.requestsOf("session.mcp_temporary.attach"), 2);
+      const methods = second.fake.requests.map((entry) => entry.method);
+      assert.isBelow(
+        methods.lastIndexOf("session.host_config.update"),
+        methods.indexOf("session.submit"),
+      );
+      const instructions = String(second.fake.hostConfigAppend);
+      assert.include(instructions, "## T3 Code orchestration");
+      assert.include(instructions, "## T3 Code browser");
+      assert.include(instructions, "## T3 Code devices");
+    }).pipe(Effect.scoped, Effect.provide(layers)),
+  );
+
+  it.effect("ignores another native branch's tool confirmation", () =>
+    Effect.gen(function* () {
+      yield* offerT3Mcp;
+      const harness = yield* openHarness({ features: adoptionFeatures });
+      const attached = yield* Deferred.make<void>();
+      harness.fake.attachGate = attached;
+      const pending = yield* Effect.forkChild(ensureThread(harness.runtime));
+      yield* Deferred.await(attached);
+
+      // Same session, binding, and tools, but a native branch: main is still waiting.
+      harness.fake.pushSessionEvent(
+        SESSION_ID,
+        "context",
+        "configured",
+        { tools: adoptionTools() },
+        null,
+        "side",
+      );
+      yield* TestClock.adjust("4999 millis");
+      assert.isUndefined(pending.pollUnsafe());
+      assert.lengthOf(harness.fake.requestsOf("session.host_config.update"), 0);
+
+      harness.fake.pushEvent("context", "configured", { tools: adoptionTools() });
+      yield* Fiber.join(pending);
+      const update = harness.fake.requestsOf("session.host_config.update")[0]!;
+      assert.include(String(update["appendSystemPrompt"]), "## T3 Code orchestration");
+    }).pipe(Effect.scoped, Effect.provide(layers)),
+  );
+
+  it.effect("waits once for a silent mount and recovers through the renew loop", () =>
+    Effect.gen(function* () {
+      yield* offerT3Mcp;
+      const first = yield* openHarness({ features: adoptionFeatures });
+      first.fake.adoptMcpOnAttach = true;
+      yield* ensureThread(first.runtime);
+      const full = first.fake.hostConfigAppend;
+      assert.include(full, "## T3 Code orchestration");
+
+      const second = yield* openHarness({
+        features: adoptionFeatures,
+        initialNativeThreadId: SESSION_ID,
+        hostConfigAppend: full,
+        hostConfigVersion: first.fake.hostConfigVersion,
+      });
+      second.fake.mcpAttachNever = true;
+      const reopened = yield* Effect.forkChild(ensureThread(second.runtime));
+      yield* TestClock.adjust("5 seconds");
+      const thread = yield* Fiber.join(reopened);
+      assert.lengthOf(second.fake.requestsOf("session.mcp_temporary.attach"), 1);
+      assert.notInclude(second.fake.hostConfigAppend, "## T3 Code orchestration");
+
+      // Later turns send no attach request and wait for nothing while the mount is silent.
+      yield* second.runtime.startTurn(turnInput(thread));
+      second.fake.pushEvent("input", "applied", { input_id: "input-1", mode: "queue" });
+      second.fake.pushEvent("turn", "start", { turn_id: "silent-turn" });
+      second.fake.pushEvent("turn", "end", {
+        turn_id: "silent-turn",
+        status: "completed",
+        reason: "end_turn",
+      });
+      yield* second.waitFor(isTerminal);
+      assert.lengthOf(second.fake.requestsOf("session.mcp_temporary.attach"), 1);
+      assert.strictEqual(second.fake.requestsOf("session.host_config.get").length, 1);
+
+      // The endpoint answers again; the existing renew loop rebinds without another message.
+      second.fake.mcpAttachNever = false;
+      second.fake.adoptMcpOnAttach = true;
+      second.fake.mcpRenewMissing = 1;
+      yield* TestClock.adjust("15 seconds");
+      yield* TestClock.adjust("1500 millis");
+
+      const recovered = yield* Effect.forkChild(
+        second.runtime.startTurn({
+          ...turnInput(thread),
+          runId: RunId.make("run-2"),
+          runOrdinal: 2,
+          providerTurnOrdinal: 2,
+          attemptId: RunAttemptId.make("attempt-2"),
+          rootNodeId: NodeId.make("node-2"),
+        }),
+      );
+      yield* TestClock.adjust("5 seconds");
+      yield* Fiber.join(recovered);
+      assert.lengthOf(second.fake.requestsOf("session.mcp_temporary.attach"), 2);
+      const instructions = String(second.fake.hostConfigAppend);
+      assert.include(instructions, "## T3 Code orchestration");
+      assert.include(instructions, "## T3 Code browser");
+      assert.include(instructions, "## T3 Code devices");
+    }).pipe(Effect.scoped, Effect.provide(layers)),
+  );
+
+  it.effect("spends one five-second budget from attach to adoption", () =>
+    Effect.gen(function* () {
+      yield* offerT3Mcp;
+      const first = yield* openHarness({ features: adoptionFeatures });
+      first.fake.adoptMcpOnAttach = true;
+      yield* ensureThread(first.runtime);
+      const full = first.fake.hostConfigAppend;
+      assert.include(full, "## T3 Code orchestration");
+
+      const second = yield* openHarness({
+        features: adoptionFeatures,
+        initialNativeThreadId: SESSION_ID,
+        hostConfigAppend: full,
+        hostConfigVersion: first.fake.hostConfigVersion,
+      });
+      second.fake.mcpAttachDelay = "4 seconds";
+      const pending = yield* Effect.forkChild(ensureThread(second.runtime));
+      yield* TestClock.adjust("4 seconds");
+      // The attach spent four of the five seconds; only one second of adoption wait is left.
+      assert.isUndefined(pending.pollUnsafe());
+      yield* TestClock.adjust("999 millis");
+      assert.isUndefined(pending.pollUnsafe());
+      yield* TestClock.adjust("1 millis");
+      const thread = yield* Fiber.join(pending);
+      assert.notInclude(second.fake.hostConfigAppend, "## T3 Code orchestration");
+
+      // The exhausted budget is not spent again on the next turn.
+      yield* second.runtime.startTurn(turnInput(thread));
+      assert.lengthOf(second.fake.requestsOf("session.mcp_temporary.attach"), 1);
+      assert.lengthOf(second.fake.requestsOf("session.submit"), 1);
     }).pipe(Effect.scoped, Effect.provide(layers)),
   );
 });
