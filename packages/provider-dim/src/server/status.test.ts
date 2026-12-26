@@ -26,6 +26,7 @@ const connection = (request: DimConnection["request"]): DimConnection => ({
   hello,
   request,
   notices: Stream.empty,
+  approvalResolved: () => undefined,
   closed: Effect.never,
 });
 

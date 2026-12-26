@@ -31,6 +31,7 @@ const daemon = {
             })
           : Effect.die(`unexpected Dim request ${method}`),
       notices: Stream.never,
+      approvalResolved: () => undefined,
       closed: Effect.never,
     }),
 };

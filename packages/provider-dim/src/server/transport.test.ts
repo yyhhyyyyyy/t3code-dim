@@ -116,6 +116,62 @@ describe("connectDim", () => {
     ),
   );
 
+  it.live("records a resolved approval before its reply fails", () =>
+    withServer(
+      (socket) => {
+        socket.setEncoding("utf8");
+        let buffer = "";
+        socket.on("data", (chunk: string) => {
+          buffer += chunk;
+          let newline = buffer.indexOf("\n");
+          while (newline >= 0) {
+            const frame = JSON.parse(buffer.slice(0, newline)) as {
+              id: number;
+              method: string;
+            };
+            buffer = buffer.slice(newline + 1);
+            newline = buffer.indexOf("\n");
+            if (frame.method === "hello") {
+              respond(socket, frame.id, { result: helloResult(4) });
+            } else if (frame.method === "approval.respond") {
+              // The daemon writes the resolved notice first, then the reply fails.
+              socket.write(
+                `${JSON.stringify({
+                  jsonrpc: "2.0",
+                  method: "approval.resolved",
+                  params: { requestId: "request-1", decision: "allow" },
+                })}\n`,
+              );
+              respond(socket, frame.id, {
+                error: {
+                  code: -32000,
+                  message: "database is locked",
+                  data: { appError: "session_grants_failed" },
+                },
+              });
+            }
+          }
+        });
+      },
+      (endpoint) =>
+        Effect.gen(function* () {
+          const connection = yield* connectDim({ endpoint, clientName: "test" });
+          const failed = yield* connection
+            .request("approval.respond", { requestId: "request-1" })
+            .pipe(
+              Effect.match({
+                onFailure: (error) => error,
+                onSuccess: () => undefined,
+              }),
+            );
+          assert.isTrue(isDimRpcError(failed));
+          // The socket is read in order, so this is known before the error resumes.
+          assert.strictEqual(connection.approvalResolved("request-1"), "allow");
+          assert.isUndefined(connection.approvalResolved("request-2"));
+        }),
+    ),
+  );
+
   it.live("greets a daemon that predates hello features once more without them", () => {
     const greetings: Array<Record<string, unknown>> = [];
     return withServer(

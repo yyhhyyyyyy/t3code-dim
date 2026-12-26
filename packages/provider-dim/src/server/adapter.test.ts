@@ -16,6 +16,7 @@ import type {
   OrchestrationV2AppThread,
   OrchestrationV2ProviderThread,
   OrchestrationV2ProviderTurn,
+  OrchestrationV2TurnItem,
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as DateTime from "effect/DateTime";
@@ -30,6 +31,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
@@ -44,7 +46,7 @@ import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
 
 import { DIM_PROVIDER, makeDimAdapter } from "./adapter.ts";
 import { dimMcpBindingId } from "./mcpBinding.ts";
-import type { DimNotice } from "./protocol.ts";
+import { type DimNotice, isRecord, recordString } from "./protocol.ts";
 import type { DimConnection } from "./transport.ts";
 import { DimRpcError, DimTransportError } from "./transport.ts";
 
@@ -53,6 +55,9 @@ const THREAD_ID = ThreadId.make("thread-adapter");
 const PROVIDER_SESSION_ID = ProviderSessionId.make("provider-session-adapter");
 const WORKSPACE = "/tmp/dim-adapter-workspace";
 const SESSION_ID = "dim-session-1";
+
+const isDimRpcError = Schema.is(DimRpcError);
+const isDimTransportError = Schema.is(DimTransportError);
 
 type Event = ProviderAdapter.ProviderAdapterEvent;
 type RuntimeMode = "full-access" | "auto-accept-edits" | "approval-required";
@@ -112,6 +117,16 @@ class FakeDim {
   usageGate: Deferred.Deferred<void> | null = null;
   failRename = false;
   failQuestionRespond = false;
+  /**
+   * One entry per `approval.respond`: a Dim error to fail with, null to accept it, or a failure
+   * that arrives after Dim has already noticed it resolved the approval.
+   */
+  approvalResponses: Array<
+    | DimRpcError
+    | DimTransportError
+    | null
+    | { readonly resolved: "allow" | "deny"; readonly failure: DimRpcError }
+  > = [];
   pendingQuestionBatches: ReadonlyArray<unknown> = [];
   failPreview = false;
   failSkills = false;
@@ -164,6 +179,8 @@ class FakeDim {
     };
   }
 
+  resolvedApprovals = new Map<string, "allow" | "deny">();
+
   get connection(): DimConnection {
     return {
       hello: this.hello,
@@ -178,11 +195,24 @@ class FakeDim {
               }),
             ),
       notices: Stream.fromQueue(this.noticeQueue),
+      approvalResolved: (requestId) => this.resolvedApprovals.get(requestId),
       closed: Deferred.await(this.closedDeferred),
     };
   }
 
   push(notice: DimNotice): void {
+    // The transport records a resolved notice as its frame arrives, before the reply resumes.
+    if (notice.method === "approval.resolved") {
+      const requestId = isRecord(notice.params)
+        ? recordString(notice.params, "requestId")
+        : undefined;
+      const decision = isRecord(notice.params)
+        ? recordString(notice.params, "decision")
+        : undefined;
+      if (requestId !== undefined && (decision === "allow" || decision === "deny")) {
+        this.resolvedApprovals.set(requestId, decision);
+      }
+    }
     Queue.offerUnsafe(this.noticeQueue, notice);
   }
 
@@ -368,6 +398,24 @@ class FakeDim {
             return yield* new DimTransportError({ detail: "question respond failed" });
           }
           return {};
+        case "approval.respond": {
+          const entry = self.approvalResponses.shift();
+          if (entry === undefined || entry === null) return {};
+          if (!isDimRpcError(entry) && !isDimTransportError(entry)) {
+            // The daemon writes the resolved notice before its reply fails (see approval.rs).
+            self.push({
+              method: "approval.resolved",
+              params: {
+                sessionId: SESSION_ID,
+                branchId: "main",
+                requestId: params["requestId"],
+                decision: entry.resolved,
+              },
+            });
+            return yield* entry.failure;
+          }
+          return yield* entry;
+        }
         case "session.context.usage":
           if (self.usageGate !== null) {
             yield* Deferred.succeed(self.usageGate, undefined);
@@ -572,6 +620,724 @@ describe("DimAdapter turn ownership", () => {
             event.providerTurn.nativeTurnRef?.nativeId === "ours",
         ),
       );
+    }).pipe(Effect.scoped, Effect.provide(layers)),
+  );
+});
+
+describe("DimAdapter approvals", () => {
+  type ApprovalItem = Extract<OrchestrationV2TurnItem, { type: "approval_request" }>;
+  const promptOf = (item: ApprovalItem): string => {
+    assert.isDefined(item.prompt);
+    return item.prompt!;
+  };
+  const approvalItem = (event: Event): ApprovalItem | undefined =>
+    event.type === "turn_item.updated" && event.turnItem.type === "approval_request"
+      ? event.turnItem
+      : undefined;
+
+  const askApproval = (
+    harness: Awaited<Effect.Success<ReturnType<typeof openHarness>>>,
+    input: {
+      readonly requestId: string;
+      readonly call: { readonly name: string; readonly input: Record<string, unknown> };
+      readonly reason?: string;
+      readonly env?: string;
+      readonly runtimeMode?: RuntimeMode;
+    },
+  ) =>
+    Effect.gen(function* () {
+      if (harness.fake.requestsOf("session.submit").length === 0) {
+        const runtimeMode = input.runtimeMode ?? "full-access";
+        const thread = yield* harness.runtime.ensureThread({
+          threadId: THREAD_ID,
+          modelSelection: modelSelection(),
+          runtimePolicy: runtimePolicy(runtimeMode),
+        });
+        yield* harness.runtime.startTurn(turnInput(thread, { runtimeMode }));
+        harness.fake.pushEvent("input", "applied", { input_id: "input-1", mode: "queue" });
+        harness.fake.pushEvent("turn", "start", { turn_id: "ours" });
+      }
+      harness.fake.push({
+        method: "approval.request",
+        params: {
+          sessionId: SESSION_ID,
+          branchId: "main",
+          requestId: input.requestId,
+          source: { kind: "tool", turn_id: "ours", request_id: "request-1", call_id: "call-1" },
+          call: input.call,
+          reason: input.reason ?? "Needs a decision",
+          ...(input.env === undefined ? {} : { env: input.env }),
+        },
+      });
+      // The card is meant to arrive before the request can be answered.
+      const itemEvent = yield* harness.waitFor(
+        (event) => approvalItem(event)?.status === "waiting",
+      );
+      const requestEvent = yield* harness.waitFor(
+        (event) =>
+          event.type === "runtime_request.updated" && event.runtimeRequest.status === "pending",
+      );
+      const runtimeRequest =
+        requestEvent.type === "runtime_request.updated" ? requestEvent.runtimeRequest : undefined;
+      assert.isDefined(runtimeRequest);
+      const turnItem = approvalItem(itemEvent);
+      assert.isDefined(turnItem);
+      return { requestId: runtimeRequest!.id, item: turnItem! };
+    });
+
+  const waitNotice = (harness: Awaited<Effect.Success<ReturnType<typeof openHarness>>>) =>
+    harness
+      .waitFor(
+        (event) => event.type === "turn_item.updated" && event.turnItem.type === "system_notice",
+      )
+      .pipe(
+        Effect.map((event) =>
+          event.type === "turn_item.updated" && event.turnItem.type === "system_notice"
+            ? event.turnItem.message
+            : "",
+        ),
+      );
+
+  const waitSettled = (
+    harness: Awaited<Effect.Success<ReturnType<typeof openHarness>>>,
+    requestId: string,
+  ) =>
+    harness
+      .waitFor(
+        (event) =>
+          event.type === "runtime_request.updated" &&
+          event.runtimeRequest.id === requestId &&
+          event.runtimeRequest.status !== "pending",
+      )
+      .pipe(
+        Effect.map((event) =>
+          event.type === "runtime_request.updated" ? event.runtimeRequest : undefined,
+        ),
+      );
+
+  type DimErrorCode = "invalid_params" | "session_grants_failed";
+  const dimError = (detail: string, appError: DimErrorCode) =>
+    new DimRpcError({
+      method: "approval.respond",
+      code: appError === "session_grants_failed" ? -32000 : -32602,
+      appError,
+      detail,
+    });
+
+  it.effect("sends a session grant only for an explicit session choice", () =>
+    Effect.gen(function* () {
+      const harness = yield* openHarness();
+      const { requestId, item } = yield* askApproval(harness, {
+        requestId: "approval-resource",
+        call: {
+          name: "request_resource_access",
+          input: {
+            path: "../sibling",
+            kind: "dir",
+            mode: "read",
+            reason: "Read the sibling checkout",
+          },
+        },
+        reason: "Grant read access to directory /Users/fixture/sibling: Read the sibling checkout",
+      });
+      assert.strictEqual(item.requestKind, "file-read");
+      assert.strictEqual(item.appName, "Dim");
+      assert.strictEqual(item.reason, "Read the sibling checkout");
+      assert.strictEqual(
+        promptOf(item),
+        'Read the directory “/Users/fixture/sibling” and everything inside it for the rest of this session. One-time access isn\'t available; to allow, choose "Allow for this session" (in the "…" menu on desktop and web).',
+      );
+      assert.deepEqual(item.options, [
+        {
+          decision: "acceptForSession",
+          label: "Allow for this session",
+          warning:
+            "One-time access isn't available. Allowing it grants access for the rest of this session.",
+        },
+        { decision: "decline", label: "Deny" },
+      ]);
+
+      yield* harness.runtime.respondToRuntimeRequest({ requestId, decision: "acceptForSession" });
+      assert.deepEqual(harness.fake.requestsOf("approval.respond"), [
+        {
+          sessionId: SESSION_ID,
+          branchId: "main",
+          requestId: "approval-resource",
+          decision: "allow",
+          grantScope: "session",
+        },
+      ]);
+      assert.strictEqual((yield* waitSettled(harness, requestId))?.decision, "acceptForSession");
+    }).pipe(Effect.scoped, Effect.provide(layers)),
+  );
+
+  it.effect("denies a one-tap allow on a resource request instead of granting the session", () =>
+    Effect.gen(function* () {
+      const harness = yield* openHarness();
+      const { requestId } = yield* askApproval(harness, {
+        requestId: "approval-plain-accept",
+        call: {
+          name: "request_resource_access",
+          input: { path: "../sibling", kind: "file", mode: "read", reason: "Read it" },
+        },
+        reason: "Grant read access to file /Users/fixture/sibling.txt: Read it",
+      });
+      yield* harness.runtime.respondToRuntimeRequest({ requestId, decision: "accept" });
+      assert.deepEqual(harness.fake.requestsOf("approval.respond"), [
+        {
+          sessionId: SESSION_ID,
+          branchId: "main",
+          requestId: "approval-plain-accept",
+          decision: "deny",
+        },
+      ]);
+      const settled = yield* waitSettled(harness, requestId);
+      assert.strictEqual(settled?.status, "resolved");
+      assert.strictEqual(settled?.decision, "decline");
+      assert.match(yield* waitNotice(harness), /Choose "Allow for this session"/u);
+    }).pipe(Effect.scoped, Effect.provide(layers)),
+  );
+
+  it.effect("denies a resource request without a grant when the user denies", () =>
+    Effect.gen(function* () {
+      const harness = yield* openHarness();
+      const { requestId } = yield* askApproval(harness, {
+        requestId: "approval-denied",
+        call: {
+          name: "request_resource_access",
+          input: {
+            path: "/Users/fixture/notes.md",
+            kind: "file",
+            mode: "write",
+            reason: "Edit notes",
+          },
+        },
+      });
+      yield* harness.runtime.respondToRuntimeRequest({ requestId, decision: "decline" });
+      assert.deepEqual(harness.fake.requestsOf("approval.respond"), [
+        {
+          sessionId: SESSION_ID,
+          branchId: "main",
+          requestId: "approval-denied",
+          decision: "deny",
+        },
+      ]);
+      assert.strictEqual((yield* waitSettled(harness, requestId))?.decision, "decline");
+    }).pipe(Effect.scoped, Effect.provide(layers)),
+  );
+
+  it.effect("separates a one-time allow from a session grant on a local read", () =>
+    Effect.gen(function* () {
+      const harness = yield* openHarness();
+      harness.fake.methods.push("session.grants.add");
+      const first = yield* askApproval(harness, {
+        requestId: "approval-once",
+        call: { name: "read", input: { path: "/Users/fixture/outside.txt" } },
+      });
+      assert.deepEqual(first.item.options, [
+        { decision: "accept", label: "Allow once" },
+        { decision: "acceptForSession", label: "Allow for this session" },
+        { decision: "decline", label: "Deny" },
+      ]);
+      yield* harness.runtime.respondToRuntimeRequest({
+        requestId: first.requestId,
+        decision: "accept",
+      });
+
+      const second = yield* askApproval(harness, {
+        requestId: "approval-session",
+        call: { name: "write", input: { path: "/Users/fixture/outside.txt" } },
+      });
+      // Dim's write grant includes reading, so the session option says both.
+      assert.deepEqual(second.item.options, [
+        { decision: "accept", label: "Allow once" },
+        {
+          decision: "acceptForSession",
+          label: "Allow for this session",
+          warning:
+            "Lets Dim read and change “/Users/fixture/outside.txt” for the rest of this session.",
+        },
+        { decision: "decline", label: "Deny" },
+      ]);
+      yield* harness.runtime.respondToRuntimeRequest({
+        requestId: second.requestId,
+        decision: "acceptForSession",
+      });
+      assert.deepEqual(harness.fake.requestsOf("approval.respond"), [
+        {
+          sessionId: SESSION_ID,
+          branchId: "main",
+          requestId: "approval-once",
+          decision: "allow",
+        },
+        {
+          sessionId: SESSION_ID,
+          branchId: "main",
+          requestId: "approval-session",
+          decision: "allow",
+          grantScope: "session",
+        },
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(layers)),
+  );
+
+  it.effect("allows once, never denies, when an old client asks a session grant of exec", () =>
+    Effect.gen(function* () {
+      const harness = yield* openHarness();
+      const { requestId, item } = yield* askApproval(harness, {
+        requestId: "approval-exec",
+        call: { name: "exec", input: { command: "git status" } },
+      });
+      assert.deepEqual(item.options, [
+        { decision: "accept", label: "Allow once" },
+        { decision: "decline", label: "Deny" },
+      ]);
+      assert.strictEqual(promptOf(item), "git status");
+      yield* harness.runtime.respondToRuntimeRequest({
+        requestId,
+        decision: "acceptForSession",
+      });
+      assert.deepEqual(harness.fake.requestsOf("approval.respond"), [
+        {
+          sessionId: SESSION_ID,
+          branchId: "main",
+          requestId: "approval-exec",
+          decision: "allow",
+        },
+      ]);
+      assert.strictEqual(
+        yield* waitNotice(harness),
+        "Dim has no session-wide grant for this approval, so it was allowed once only.",
+      );
+    }).pipe(Effect.scoped, Effect.provide(layers)),
+  );
+
+  it.effect("falls back to a one-time allow when Dim refuses the grant scope", () =>
+    Effect.gen(function* () {
+      const harness = yield* openHarness();
+      harness.fake.methods.push("session.grants.add");
+      harness.fake.approvalResponses = [dimError("Invalid request parameters", "invalid_params")];
+      const { requestId } = yield* askApproval(harness, {
+        requestId: "approval-refused",
+        call: { name: "read", input: { path: "/Users/fixture/outside.txt" } },
+      });
+      yield* harness.runtime.respondToRuntimeRequest({
+        requestId,
+        decision: "acceptForSession",
+      });
+      assert.deepEqual(harness.fake.requestsOf("approval.respond"), [
+        {
+          sessionId: SESSION_ID,
+          branchId: "main",
+          requestId: "approval-refused",
+          decision: "allow",
+          grantScope: "session",
+        },
+        {
+          sessionId: SESSION_ID,
+          branchId: "main",
+          requestId: "approval-refused",
+          decision: "allow",
+        },
+      ]);
+      assert.strictEqual((yield* waitSettled(harness, requestId))?.decision, "accept");
+      assert.match(yield* waitNotice(harness), /allowed once instead/u);
+
+      const next = yield* askApproval(harness, {
+        requestId: "approval-after",
+        call: { name: "edit", input: { path: "/Users/fixture/outside.txt" } },
+      });
+      assert.deepEqual(next.item.options, [
+        { decision: "accept", label: "Allow once" },
+        { decision: "decline", label: "Deny" },
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(layers)),
+  );
+
+  it.effect("reads the grant target from Dim's ask without splitting at a colon", () =>
+    Effect.gen(function* () {
+      const harness = yield* openHarness();
+      const first = yield* askApproval(harness, {
+        requestId: "approval-colon-reason",
+        call: {
+          name: "request_resource_access",
+          input: {
+            path: "../nested/b.txt",
+            kind: "file",
+            mode: "write",
+            reason: "Check docs: compare the two editions",
+          },
+        },
+        reason:
+          "Grant write access to file /Users/fixture/folder/nested/b.txt: Check docs: compare the two editions",
+      });
+      assert.match(
+        promptOf(first.item),
+        /^Read and change “\/Users\/fixture\/folder\/nested\/b\.txt” for/u,
+      );
+      assert.notMatch(promptOf(first.item), /Check docs/u);
+      assert.strictEqual(first.item.reason, "Check docs: compare the two editions");
+
+      // A colon inside the path itself must not split it either.
+      const second = yield* askApproval(harness, {
+        requestId: "approval-colon-path",
+        call: {
+          name: "request_resource_access",
+          input: {
+            path: "/Users/fixture/a: b/file.txt",
+            kind: "file",
+            mode: "read",
+            reason: "why: because",
+          },
+        },
+        reason: "Grant read access to file /Users/fixture/a: b/file.txt: why: because",
+      });
+      assert.match(promptOf(second.item), /^Read “\/Users\/fixture\/a: b\/file\.txt” for/u);
+
+      // Windows drive paths are grant targets too.
+      const windows = yield* askApproval(harness, {
+        requestId: "approval-windows",
+        call: {
+          name: "request_resource_access",
+          input: { path: "C:\\Temp\\b.txt", kind: "file", mode: "read", reason: "windows" },
+        },
+        reason: "Grant read access to file C:\\Temp\\b.txt: windows",
+      });
+      assert.match(promptOf(windows.item), /^Read “C:\\Temp\\b\.txt” for/u);
+
+      // An ask this code cannot parse is shown whole instead of guessed at.
+      const third = yield* askApproval(harness, {
+        requestId: "approval-unparsed",
+        call: {
+          name: "request_resource_access",
+          input: { path: "../x.txt", kind: "file", mode: "read", reason: "why" },
+        },
+        reason: "Grant read access to file /Users/fixture/x.txt: something else",
+      });
+      assert.match(
+        promptOf(third.item),
+        /^Grant read access to file \/Users\/fixture\/x\.txt: something else One-time access/u,
+      );
+    }).pipe(Effect.scoped, Effect.provide(layers)),
+  );
+
+  it.effect("does not offer a write grant a read-only session would refuse", () =>
+    Effect.gen(function* () {
+      const harness = yield* openHarness({ runtimePolicy: runtimePolicy("approval-required") });
+      const { requestId, item } = yield* askApproval(harness, {
+        requestId: "approval-read-only",
+        runtimeMode: "approval-required",
+        call: {
+          name: "request_resource_access",
+          input: {
+            path: "/Users/fixture/notes.md",
+            kind: "file",
+            mode: "write",
+            reason: "Edit notes",
+          },
+        },
+        reason: "Grant write access to file /Users/fixture/notes.md: Edit notes",
+      });
+      assert.deepEqual(item.options, [{ decision: "decline", label: "Deny" }]);
+      assert.match(promptOf(item), /Supervised \(read-only\)/u);
+
+      yield* harness.runtime.respondToRuntimeRequest({ requestId, decision: "accept" });
+      assert.deepEqual(harness.fake.requestsOf("approval.respond"), [
+        {
+          sessionId: SESSION_ID,
+          branchId: "main",
+          requestId: "approval-read-only",
+          decision: "deny",
+        },
+      ]);
+      assert.strictEqual((yield* waitSettled(harness, requestId))?.decision, "decline");
+      assert.match(yield* waitNotice(harness), /Supervised \(read-only\)/u);
+    }).pipe(Effect.scoped, Effect.provide(layers)),
+  );
+
+  it.effect("keeps the narrowed answer when T3 redelivers it", () =>
+    Effect.gen(function* () {
+      const harness = yield* openHarness();
+      harness.fake.methods.push("session.grants.add");
+      harness.fake.approvalResponses = [
+        dimError("Invalid request parameters", "invalid_params"),
+        new DimTransportError({ detail: "Dim approval.respond timed out" }),
+      ];
+      const read = yield* askApproval(harness, {
+        requestId: "approval-retry-read",
+        call: { name: "read", input: { path: "/Users/fixture/outside.txt" } },
+      });
+      const failed = yield* harness.runtime
+        .respondToRuntimeRequest({ requestId: read.requestId, decision: "acceptForSession" })
+        .pipe(Effect.flip);
+      assert.strictEqual(failed._tag, "ProviderAdapterRuntimeRequestResponseError");
+
+      // What EffectWorker's retry does: the same answer for the same request.
+      yield* harness.runtime.respondToRuntimeRequest({
+        requestId: read.requestId,
+        decision: "acceptForSession",
+      });
+      const answered = harness.fake.requestsOf("approval.respond");
+      assert.strictEqual(answered.length, 3);
+      assert.deepEqual(answered[0]?.["grantScope"], "session");
+      assert.isUndefined(answered[1]?.["grantScope"]);
+      assert.isUndefined(answered[2]?.["grantScope"]);
+      assert.strictEqual((yield* waitSettled(harness, read.requestId))?.decision, "accept");
+      assert.match(
+        yield* waitNotice(harness),
+        /Dim refused the session-wide grant .*allowed once instead/u,
+      );
+    }).pipe(Effect.scoped, Effect.provide(layers)),
+  );
+
+  it.effect("does not record an allow Dim never confirmed", () =>
+    Effect.gen(function* () {
+      const harness = yield* openHarness();
+      harness.fake.methods.push("session.grants.add");
+      harness.fake.approvalResponses = [
+        dimError("Session grants storage is unavailable", "session_grants_failed"),
+        dimError("Approval is absent or already resolved", "invalid_params"),
+      ];
+      const { requestId } = yield* askApproval(harness, {
+        requestId: "approval-unconfirmed",
+        call: { name: "read", input: { path: "/Users/fixture/outside.txt" } },
+      });
+      yield* harness.runtime.respondToRuntimeRequest({
+        requestId,
+        decision: "acceptForSession",
+      });
+      assert.strictEqual(harness.fake.requestsOf("approval.respond").length, 2);
+      const settled = yield* waitSettled(harness, requestId);
+      assert.strictEqual(settled?.status, "cancelled");
+      assert.isUndefined(settled?.decision);
+      assert.match(yield* waitNotice(harness), /couldn't confirm your answer/u);
+
+      const next = yield* askApproval(harness, {
+        requestId: "approval-after-save-failure",
+        call: { name: "read", input: { path: "/Users/fixture/outside.txt" } },
+      });
+      assert.isTrue(
+        next.item.options?.some((option) => option.decision === "acceptForSession") ?? false,
+      );
+    }).pipe(Effect.scoped, Effect.provide(layers)),
+  );
+
+  it.effect("records an answer Dim cancelled as cancelled", () =>
+    Effect.gen(function* () {
+      const harness = yield* openHarness();
+      harness.fake.approvalResponses = [dimError("Approval was cancelled", "invalid_params")];
+      const { requestId } = yield* askApproval(harness, {
+        requestId: "approval-stopped",
+        call: { name: "read", input: { path: "/Users/fixture/outside.txt" } },
+      });
+      yield* harness.runtime.respondToRuntimeRequest({ requestId, decision: "accept" });
+      assert.strictEqual(harness.fake.requestsOf("approval.respond").length, 1);
+      const settled = yield* waitSettled(harness, requestId);
+      assert.strictEqual(settled?.status, "cancelled");
+      assert.isUndefined(settled?.decision);
+    }).pipe(Effect.scoped, Effect.provide(layers)),
+  );
+
+  it.effect("never grants a session from acceptAlways", () =>
+    Effect.gen(function* () {
+      const harness = yield* openHarness();
+      harness.fake.methods.push("session.grants.add");
+      const read = yield* askApproval(harness, {
+        requestId: "approval-always-read",
+        call: { name: "read", input: { path: "/Users/fixture/outside.txt" } },
+      });
+      yield* harness.runtime.respondToRuntimeRequest({
+        requestId: read.requestId,
+        decision: "acceptAlways",
+      });
+      assert.strictEqual((yield* waitSettled(harness, read.requestId))?.decision, "accept");
+      assert.match(
+        yield* waitNotice(harness),
+        /Only "Allow for this session" grants Dim a session/u,
+      );
+
+      const resource = yield* askApproval(harness, {
+        requestId: "approval-always-resource",
+        call: {
+          name: "request_resource_access",
+          input: { path: "../sibling", kind: "dir", mode: "read", reason: "Read it" },
+        },
+        reason: "Grant read access to directory /Users/fixture/sibling: Read it",
+      });
+      yield* harness.runtime.respondToRuntimeRequest({
+        requestId: resource.requestId,
+        decision: "acceptAlways",
+      });
+      assert.deepEqual(harness.fake.requestsOf("approval.respond"), [
+        {
+          sessionId: SESSION_ID,
+          branchId: "main",
+          requestId: "approval-always-read",
+          decision: "allow",
+        },
+        {
+          sessionId: SESSION_ID,
+          branchId: "main",
+          requestId: "approval-always-resource",
+          decision: "deny",
+        },
+      ]);
+      assert.strictEqual((yield* waitSettled(harness, resource.requestId))?.decision, "decline");
+      assert.match(yield* waitNotice(harness), /Choose "Allow for this session"/u);
+    }).pipe(Effect.scoped, Effect.provide(layers)),
+  );
+
+  it.effect("keeps every character of a grant target, including a trailing space", () =>
+    Effect.gen(function* () {
+      const harness = yield* openHarness();
+      const resource = yield* askApproval(harness, {
+        requestId: "approval-trailing-resource",
+        call: {
+          name: "request_resource_access",
+          input: {
+            path: "/Users/fixture/folder: name ",
+            kind: "dir",
+            mode: "write",
+            reason: "why",
+          },
+        },
+        reason: "Grant write access to directory /Users/fixture/folder: name : why",
+      });
+      assert.match(
+        promptOf(resource.item),
+        /^Read and change the directory “\/Users\/fixture\/folder: name ” and everything inside it for/u,
+      );
+
+      harness.fake.methods.push("session.grants.add");
+      const write = yield* askApproval(harness, {
+        requestId: "approval-trailing-write",
+        call: { name: "write", input: { path: "/Users/fixture/note.txt ", content: "x" } },
+      });
+      const sessionOption = write.item.options?.find(
+        (option) => option.decision === "acceptForSession",
+      );
+      assert.strictEqual(
+        sessionOption?.warning,
+        "Lets Dim read and change “/Users/fixture/note.txt ” for the rest of this session.",
+      );
+    }).pipe(Effect.scoped, Effect.provide(layers)),
+  );
+
+  it.effect("says an answer may have landed when its reply timed out", () =>
+    Effect.gen(function* () {
+      const harness = yield* openHarness();
+      harness.fake.methods.push("session.grants.add");
+      harness.fake.approvalResponses = [
+        new DimTransportError({ detail: "Dim approval.respond timed out" }),
+      ];
+      const { requestId } = yield* askApproval(harness, {
+        requestId: "approval-timeout",
+        call: { name: "read", input: { path: "/Users/fixture/outside.txt" } },
+      });
+      const failed = yield* harness.runtime
+        .respondToRuntimeRequest({ requestId, decision: "acceptForSession" })
+        .pipe(Effect.flip);
+      assert.strictEqual(failed._tag, "ProviderAdapterRuntimeRequestResponseError");
+      // Dim took the answer while the reply was lost.
+      harness.fake.push({
+        method: "approval.resolved",
+        params: {
+          sessionId: SESSION_ID,
+          branchId: "main",
+          requestId: "approval-timeout",
+          decision: "allow",
+        },
+      });
+      yield* harness.runtime.respondToRuntimeRequest({
+        requestId,
+        decision: "acceptForSession",
+      });
+      assert.strictEqual(harness.fake.requestsOf("approval.respond").length, 1);
+      const settled = yield* waitSettled(harness, requestId);
+      assert.strictEqual(settled?.status, "cancelled");
+      assert.isUndefined(settled?.decision);
+      const notice = yield* waitNotice(harness);
+      assert.match(notice, /may already have taken effect/u);
+      assert.match(notice, /grant may already be open/u);
+    }).pipe(Effect.scoped, Effect.provide(layers)),
+  );
+
+  it.effect("settles a deny Dim already accepted without a second answer", () =>
+    Effect.gen(function* () {
+      const harness = yield* openHarness();
+      harness.fake.approvalResponses = [
+        new DimTransportError({ detail: "Dim approval.respond timed out" }),
+      ];
+      const { requestId } = yield* askApproval(harness, {
+        requestId: "approval-lost-deny",
+        call: { name: "read", input: { path: "/Users/fixture/outside.txt" } },
+      });
+      const failed = yield* harness.runtime
+        .respondToRuntimeRequest({ requestId, decision: "decline" })
+        .pipe(Effect.flip);
+      assert.strictEqual(failed._tag, "ProviderAdapterRuntimeRequestResponseError");
+      harness.fake.push({
+        method: "approval.resolved",
+        params: {
+          sessionId: SESSION_ID,
+          branchId: "main",
+          requestId: "approval-lost-deny",
+          decision: "deny",
+        },
+      });
+      yield* harness.runtime.respondToRuntimeRequest({ requestId, decision: "decline" });
+      assert.strictEqual(harness.fake.requestsOf("approval.respond").length, 1);
+      const settled = yield* waitSettled(harness, requestId);
+      assert.strictEqual(settled?.status, "resolved");
+      assert.strictEqual(settled?.decision, "decline");
+    }).pipe(Effect.scoped, Effect.provide(layers)),
+  );
+
+  it.effect("stops answering once Dim accepted a grant it could not save", () =>
+    Effect.gen(function* () {
+      const harness = yield* openHarness();
+      harness.fake.methods.push("session.grants.add");
+      harness.fake.approvalResponses = [
+        {
+          resolved: "allow",
+          failure: dimError("database is locked", "session_grants_failed"),
+        },
+      ];
+      const { requestId } = yield* askApproval(harness, {
+        requestId: "approval-save-failed",
+        call: { name: "read", input: { path: "/Users/fixture/outside.txt" } },
+      });
+      yield* harness.runtime.respondToRuntimeRequest({
+        requestId,
+        decision: "acceptForSession",
+      });
+      assert.strictEqual(harness.fake.requestsOf("approval.respond").length, 1);
+      const settled = yield* waitSettled(harness, requestId);
+      assert.strictEqual(settled?.status, "cancelled");
+      assert.isUndefined(settled?.decision);
+      assert.match(yield* waitNotice(harness), /could not save the session grant/u);
+    }).pipe(Effect.scoped, Effect.provide(layers)),
+  );
+
+  it.effect("sends the card before the request that can be answered", () =>
+    Effect.gen(function* () {
+      const harness = yield* openHarness();
+      const { requestId, item } = yield* askApproval(harness, {
+        requestId: "approval-order",
+        call: { name: "read", input: { path: "/Users/fixture/outside.txt" } },
+      });
+      const seen = yield* Ref.get(harness.events);
+      const itemIndex = seen.findIndex(
+        (event) => event.type === "turn_item.updated" && event.turnItem.id === item.id,
+      );
+      const requestIndex = seen.findIndex(
+        (event) =>
+          event.type === "runtime_request.updated" &&
+          event.runtimeRequest.id === requestId &&
+          event.runtimeRequest.status === "pending",
+      );
+      assert.isAtLeast(itemIndex, 0);
+      assert.isAbove(requestIndex, itemIndex);
     }).pipe(Effect.scoped, Effect.provide(layers)),
   );
 });

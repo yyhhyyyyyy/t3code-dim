@@ -54,6 +54,7 @@ const makeHarness = Effect.fn("DimAuthTest.makeHarness")(function* (complete: bo
             ],
           },
           notices: Stream.empty,
+          approvalResolved: () => undefined,
           closed: Effect.never,
         }),
     },

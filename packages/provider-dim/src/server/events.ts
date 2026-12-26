@@ -7,7 +7,10 @@ import type {
   OrchestrationV2ProviderTurn,
   OrchestrationV2UserInputQuestion,
 } from "@t3tools/contracts/orchestrationV2";
-import type { ProviderRequestKind } from "@t3tools/contracts/providerPolicy";
+import type {
+  ProviderApprovalOption,
+  ProviderRequestKind,
+} from "@t3tools/contracts/providerPolicy";
 import type { ToolActivityIcon, ToolActivitySource } from "@t3tools/contracts/providerRuntime";
 import type { ServerProviderModel } from "@t3tools/contracts/server";
 import { mcpToolPresentation } from "@t3tools/provider-core/server/mcpToolPresentation";
@@ -204,6 +207,12 @@ const inputText = (input: Record<string, unknown>, key: string): string | undefi
   return value === undefined || value === "" ? undefined : value;
 };
 
+/** A path as the model wrote it: Dim grants that exact target, so trimming it changes the name. */
+const inputPath = (input: Record<string, unknown>, key: string): string | undefined => {
+  const value = recordString(input, key);
+  return value === undefined || value === "" ? undefined : value;
+};
+
 // Only `request` carries a title; the other actions read as what they do to the team.
 const DIM_AGENT_ACTION_TITLES: Readonly<Record<string, string>> = {
   cancel: "Cancel agent task",
@@ -218,7 +227,7 @@ const DIM_AGENT_ACTION_TITLES: Readonly<Record<string, string>> = {
 
 /** A Dim call's row title: the title the model gave it, or its action and target. */
 export function dimToolTitle(name: string, input: Record<string, unknown>): string | null {
-  const path = inputText(input, "path");
+  const path = inputPath(input, "path");
   switch (name) {
     case "exec":
     case "execute":
@@ -398,19 +407,250 @@ export function dimAskUserQuestions(
   return questions;
 }
 
-export function dimApprovalKind(name: string): ProviderRequestKind {
+export const DIM_RESOURCE_ACCESS_TOOL = "request_resource_access";
+
+export interface DimResourceAccess {
+  readonly path: string;
+  readonly kind: "file" | "dir";
+  readonly mode: "read" | "write";
+  /** The requester's own reason, trimmed; Dim composes it into its ask. */
+  readonly reason: string;
+}
+
+/** A `request_resource_access` grant, or null when Dim's own parser would refuse the call. */
+export function dimResourceAccess(input: Record<string, unknown>): DimResourceAccess | null {
+  const path = recordString(input, "path")?.trim();
+  const kind = recordString(input, "kind");
+  const mode = recordString(input, "mode");
+  const reason = recordString(input, "reason")?.trim();
+  if (
+    path === undefined ||
+    path === "" ||
+    reason === undefined ||
+    reason === "" ||
+    (kind !== "file" && kind !== "dir") ||
+    (mode !== "read" && mode !== "write")
+  ) {
+    return null;
+  }
+  return { path, kind, mode, reason };
+}
+
+/** A resolved grant target: a POSIX path, a Windows drive path, or a UNC share. */
+const dimGrantPathLooksAbsolute = (path: string): boolean =>
+  path.startsWith("/") || /^[A-Za-z]:[\\/]/u.test(path) || path.startsWith("\\\\");
+
+/** Quotes a path so invisible characters, such as a trailing space, stay visible. */
+export const dimQuotedPath = (path: string): string => `“${path}”`;
+
+/**
+ * The path Dim says it will grant. Its ask is `Grant <mode> access to <kind> <path>: <reason>`,
+ * and the reason is the requester's own text, so only an ask that ends with exactly that reason
+ * names a path; anything else stays unparsed rather than guessed.
+ */
+export function dimResourceGrantPath(
+  reason: string | undefined,
+  access: DimResourceAccess,
+): string | null {
+  const kind = access.kind === "dir" ? "directory" : "file";
+  const prefix = `Grant ${access.mode} access to ${kind} `;
+  if (reason === undefined || !reason.startsWith(prefix)) return null;
+  const rest = reason.slice(prefix.length);
+  const suffix = `: ${access.reason}`;
+  if (!rest.endsWith(suffix)) return null;
+  const path = rest.slice(0, rest.length - suffix.length);
+  return dimGrantPathLooksAbsolute(path) ? path : null;
+}
+
+export function dimApprovalKind(
+  name: string,
+  input: Record<string, unknown> = {},
+): ProviderRequestKind {
+  const resource = name === DIM_RESOURCE_ACCESS_TOOL ? dimResourceAccess(input) : null;
+  if (resource !== null) return resource.mode === "write" ? "file-change" : "file-read";
   if (name === "exec" || name === "exec_stop") return "command";
   if (name === "write" || name === "edit") return "file-change";
   if (name === "read" || name === "glob" || name === "grep") return "file-read";
   return "permission";
 }
 
-export function dimApprovalOptions(): ReadonlyArray<{
-  decision: "accept" | "decline";
-  label: string;
-}> {
+const DIM_APPROVAL_INPUT_PREVIEW_CHARS = 1_200;
+
+function dimApprovalInputPreview(input: Record<string, unknown>): string | null {
+  if (Object.keys(input).length === 0) return null;
+  let text: string;
+  try {
+    text = JSON.stringify(input) ?? "";
+  } catch {
+    return null;
+  }
+  if (text === "") return null;
+  if (text.length <= DIM_APPROVAL_INPUT_PREVIEW_CHARS) return text;
+  const end = splitsSurrogatePair(text, DIM_APPROVAL_INPUT_PREVIEW_CHARS)
+    ? DIM_APPROVAL_INPUT_PREVIEW_CHARS - 1
+    : DIM_APPROVAL_INPUT_PREVIEW_CHARS;
+  return `${text.slice(0, end)}…`;
+}
+
+/** What an approval asks for, shown in place of the tool's bare name. */
+export function dimApprovalPrompt(input: {
+  readonly name: string;
+  readonly callInput: Record<string, unknown>;
+  readonly mcp?: DimMcpIdentity;
+}): string {
+  const path = inputPath(input.callInput, "path");
+  switch (input.name) {
+    case "exec":
+    case "execute": {
+      const command = inputText(input.callInput, "command");
+      return command ?? "Run a shell command";
+    }
+    case "exec_stop": {
+      const taskId = inputText(input.callInput, "taskId");
+      return taskId === undefined
+        ? "Stop a background command"
+        : `Stop background command ${taskId}`;
+    }
+    case "read":
+      return path === undefined ? "Read a file" : `Read ${dimQuotedPath(path)}`;
+    case "write":
+      return path === undefined ? "Write a file" : `Write ${dimQuotedPath(path)}`;
+    case "edit":
+      return path === undefined ? "Edit a file" : `Edit ${dimQuotedPath(path)}`;
+    case "glob": {
+      const pattern = inputText(input.callInput, "pattern");
+      return pattern === undefined
+        ? "Find files"
+        : `Find files matching ${pattern}${path === undefined ? "" : ` under ${dimQuotedPath(path)}`}`;
+    }
+    case "grep": {
+      const pattern = inputText(input.callInput, "pattern");
+      return pattern === undefined
+        ? "Search files"
+        : `Search for ${pattern}${path === undefined ? "" : ` in ${dimQuotedPath(path)}`}`;
+    }
+    case "web_fetch": {
+      const url = inputText(input.callInput, "url");
+      return url === undefined ? "Fetch a web page" : `Fetch ${url}`;
+    }
+    case "web_search": {
+      const query = inputText(input.callInput, "query");
+      return query === undefined ? "Search the web" : `Search the web for ${query}`;
+    }
+    case "skill": {
+      const skill = inputText(input.callInput, "skill_name");
+      return skill === undefined ? "Use a Skill" : `Use the Skill ${skill}`;
+    }
+    case "codemode":
+      return inputText(input.callInput, "title") ?? "Run code";
+    case "agent":
+      return "Manage a Dim agent";
+  }
+  const presentation = input.mcp === undefined ? null : dimMcpToolPresentation(input.mcp);
+  const title = presentation?.title ?? presentation?.toolName ?? input.name;
+  const preview = dimApprovalInputPreview(input.callInput);
+  return preview === null ? title : `${title}\n${preview}`;
+}
+
+/**
+ * A resource request has no one-time form: allowing it always lasts the rest of the session, and
+ * in a read-only session a write grant would never be honored. The wording says which option
+ * allows it because desktop and web keep that option in the overflow menu.
+ */
+export function dimResourceAccessPrompt(input: {
+  readonly access: DimResourceAccess;
+  /** The path Dim will actually grant, or null when its ask cannot be read for certain. */
+  readonly resolvedPath: string | null;
+  /** Dim's full ask, shown verbatim when the path cannot be read for certain. */
+  readonly reason?: string;
+  readonly blockedByReadOnly: boolean;
+}): string {
+  const { access } = input;
+  const modeNote = input.blockedByReadOnly
+    ? "This session is in Supervised (read-only) mode, which never allows writes. Switch to Auto-accept edits or Full access and ask again."
+    : 'One-time access isn\'t available; to allow, choose "Allow for this session" (in the "…" menu on desktop and web).';
+  if (input.resolvedPath === null) {
+    // Dim's ask verbatim: a guessed target would be worse than the whole sentence.
+    return `${input.reason ?? access.path} ${modeNote}`;
+  }
+  const quoted = dimQuotedPath(input.resolvedPath);
+  const object =
+    access.kind === "dir" ? `the directory ${quoted} and everything inside it` : quoted;
+  const verb = access.mode === "write" ? "Read and change" : "Read";
+  return input.blockedByReadOnly
+    ? `${verb} ${object}. ${modeNote}`
+    : `${verb} ${object} for the rest of this session. ${modeNote}`;
+}
+
+/** The app asking: the MCP server behind the call, or Dim for its own tools. */
+export function dimApprovalAppName(mcp: DimMcpIdentity | undefined): string {
+  if (mcp === undefined) return "Dim";
+  if (T3_TEMPORARY_MCP_SERVER.test(mcp.serverId)) return "T3 Code";
+  return mcp.serverId.startsWith("temporary:")
+    ? mcp.serverId.slice(mcp.serverId.lastIndexOf(":") + 1)
+    : mcp.serverId;
+}
+
+/** The file tool whose approval Dim can turn into a session grant (its own clients' rule). */
+export function dimFileGrantTarget(input: {
+  readonly name: string;
+  readonly callInput: Record<string, unknown>;
+}): { readonly mode: "read" | "write" } | null {
+  if (input.name !== "read" && input.name !== "write" && input.name !== "edit") return null;
+  if (inputPath(input.callInput, "path") === undefined) return null;
+  const env = recordString(input.callInput, "env");
+  if (env !== undefined && env !== "local") return null;
+  return { mode: input.name === "read" ? "read" : "write" };
+}
+
+/** Dim's write grant also allows reading, so the session option names both (R6). */
+export function dimSessionGrantWarning(input: {
+  readonly name: string;
+  readonly callInput: Record<string, unknown>;
+}): string | undefined {
+  if (input.name !== "write" && input.name !== "edit") return undefined;
+  const path = inputPath(input.callInput, "path");
+  return path === undefined
+    ? "Lets Dim read and change this file for the rest of this session."
+    : `Lets Dim read and change ${dimQuotedPath(path)} for the rest of this session.`;
+}
+
+export const DIM_RESOURCE_ACCESS_WARNING =
+  "One-time access isn't available. Allowing it grants access for the rest of this session.";
+
+export function dimApprovalOptions(input: {
+  readonly resourceAccess: DimResourceAccess | null;
+  /** A write grant this session's read-only preset would refuse anyway. */
+  readonly resourceWriteBlocked: boolean;
+  /** Whether Dim binds a session grant to the plain allow of this approval. */
+  readonly sessionGrant: boolean;
+  readonly sessionGrantWarning?: string;
+}): ReadonlyArray<ProviderApprovalOption> {
+  if (input.resourceAccess !== null) {
+    return input.resourceWriteBlocked
+      ? [{ decision: "decline", label: "Deny" }]
+      : [
+          {
+            decision: "acceptForSession",
+            label: "Allow for this session",
+            warning: DIM_RESOURCE_ACCESS_WARNING,
+          },
+          { decision: "decline", label: "Deny" },
+        ];
+  }
   return [
-    { decision: "accept", label: "Allow" },
+    { decision: "accept", label: "Allow once" },
+    ...(input.sessionGrant
+      ? [
+          {
+            decision: "acceptForSession" as const,
+            label: "Allow for this session",
+            ...(input.sessionGrantWarning === undefined
+              ? {}
+              : { warning: input.sessionGrantWarning }),
+          },
+        ]
+      : []),
     { decision: "decline", label: "Deny" },
   ];
 }

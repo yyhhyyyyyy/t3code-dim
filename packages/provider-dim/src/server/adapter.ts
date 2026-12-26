@@ -27,6 +27,7 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
@@ -46,13 +47,21 @@ import { turnScopedSelectionTransition } from "@t3tools/provider-core/server/sel
 
 import {
   buildDimThreadSnapshot,
+  DIM_RESOURCE_ACCESS_TOOL,
+  dimApprovalAppName,
   dimApprovalKind,
   dimApprovalOptions,
+  dimApprovalPrompt,
   dimDelta,
+  dimFileGrantTarget,
+  dimResourceAccessPrompt,
+  dimResourceGrantPath,
+  dimSessionGrantWarning,
   dimModelOutputEnd,
   dimModelProgress,
   dimProviderFailure,
   dimAskUserQuestions,
+  dimResourceAccess,
   dimToolCalls,
   dimFileSearchResults,
   dimMcpIdentity,
@@ -68,6 +77,7 @@ import {
   dimTurnEndSequence,
   dimUserInput,
   type DimMcpIdentity,
+  type DimResourceAccess,
 } from "./events.ts";
 import {
   DIM_BRANCH,
@@ -89,7 +99,12 @@ import type { McpProviderSessionConfig } from "@t3tools/provider-core/server/mcp
 import type { DimDaemonError } from "./daemon.ts";
 import { dimMcpBindingId } from "./mcpBinding.ts";
 import { dimSkillMentionText, hasDimSkillMention } from "./prompts.ts";
-import { DimRpcError, type DimConnection, type DimConnectionError } from "./transport.ts";
+import {
+  DimRpcError,
+  DimTransportError,
+  type DimConnection,
+  type DimConnectionError,
+} from "./transport.ts";
 
 export const DIM_PROVIDER: ProviderDriverKind = ProviderDriverKind.make("dim");
 
@@ -200,6 +215,7 @@ const DIM_MCP_ATTACH_TIMEOUT = "5 seconds";
 const DIM_CONTEXT_USAGE_TIMEOUT = "2 seconds";
 const DIM_STEER_TIMEOUT = "10 seconds";
 const DIM_SKILLS_TIMEOUT = "3 seconds";
+const DIM_APPROVAL_METHODS_TIMEOUT = "2 seconds";
 const DIM_MAX_SEEN_EVENT_IDS = 2_048;
 // The daemon refuses a frame above 16 MiB, and every base64 image rides in one submit frame.
 const DIM_SUBMIT_IMAGE_BASE64_BUDGET = 12 * 1024 * 1024;
@@ -292,9 +308,24 @@ interface StreamState {
   flushFiber: Fiber.Fiber<void, never> | null;
 }
 
+interface DimApprovalAnswer {
+  readonly decision: "allow" | "deny";
+  readonly grantScope: "session" | null;
+}
+
 interface PendingApproval {
   readonly nativeRequestId: string;
   readonly requestId: RuntimeRequestId;
+  /** Set when Dim's `request_resource_access` asks for a grant that has no one-time form. */
+  readonly resourceAccess: DimResourceAccess | null;
+  /** A write grant the session's read-only preset would refuse anyway. */
+  readonly resourceWriteBlocked: boolean;
+  /** Whether Dim would bind a session grant to this approval's plain allow. */
+  readonly sessionGrant: boolean;
+  /** The answer already sent for this request; T3 retries resend it instead of widening. */
+  answer: DimApprovalAnswer | null;
+  /** Why Dim refused the session scope; retries explain that reason instead of guessing. */
+  refusal: DimAnswerRefusal | null;
   runtimeRequest: OrchestrationV2RuntimeRequest;
   node: OrchestrationV2ExecutionNode;
   turnItem: OrchestrationV2TurnItem;
@@ -319,6 +350,38 @@ interface ThreadState {
 
 const protocolError = (detail: string) =>
   new ProviderAdapter.ProviderAdapterProtocolError({ driver: DIM_PROVIDER, detail });
+
+const DIM_DECIDE_SETTLED = /absent or already resolved|was cancelled|branch is closed/iu;
+const DIM_DECIDE_CANCELLED = /was cancelled|branch is closed/iu;
+const DIM_DECIDE_HUMAN_REQUIRED = /requires a direct human decision/iu;
+
+interface DimAnswerRefusal {
+  readonly reason: string;
+  /** The daemon does not know `grantScope`; only then does this connection stop offering one. */
+  readonly unsupported: boolean;
+}
+
+/** Why Dim refused an approval's `grantScope`, or null when the failure was about something else. */
+function dimGrantScopeRefusal(error: DimRpcError): DimAnswerRefusal | null {
+  if (error.appError !== "session_grants_failed" && error.code !== -32602) return null;
+  if (DIM_DECIDE_SETTLED.test(error.detail) || DIM_DECIDE_HUMAN_REQUIRED.test(error.detail)) {
+    return null;
+  }
+  // A daemon older than grant scopes decodes the unknown field and names nothing better.
+  return error.detail === "Invalid request parameters"
+    ? { reason: "this Dim version cannot save an approval grant", unsupported: true }
+    : { reason: error.detail, unsupported: false };
+}
+
+/** Dim no longer holds the approval: another client answered it, or its turn was cancelled. */
+function dimDecisionSettled(error: DimRpcError | DimTransportError): boolean {
+  return isDimRpcError(error) && DIM_DECIDE_SETTLED.test(error.detail);
+}
+
+/** The turn was stopped before the answer landed; the request is definitively cancelled. */
+function dimDecisionCancelled(error: DimRpcError | DimTransportError): boolean {
+  return isDimRpcError(error) && DIM_DECIDE_CANCELLED.test(error.detail);
+}
 
 type DimPermissionPreset = "read-only" | "workspace-write" | "full-access";
 
@@ -493,6 +556,8 @@ export const makeDimAdapter = Effect.fn("DimAdapter.make")(function* (options: D
       let appliedPreset: DimPermissionPreset | null = null;
       let appliedTitle: string | null = null;
       let sessionMethods: { sessionId: string; names: ReadonlySet<string> } | null = null;
+      /** Set once Dim answers a grant-scoped allow with a refusal, so later cards stop offering it. */
+      let grantScopeRefused = false;
       let mcpBindingId: string | null = null;
       let mcpAttachedFor: string | null = null;
       let mcpRenew: Fiber.Fiber<void, never> | null = null;
@@ -1531,6 +1596,9 @@ export const makeDimAdapter = Effect.fn("DimAdapter.make")(function* (options: D
         const call = isRecord(params["call"]) ? params["call"] : null;
         if (nativeRequestId === undefined || call === null) return;
         const name = recordString(call, "name") ?? "tool";
+        const callInput = isRecord(call["input"]) ? call["input"] : {};
+        const mcp = dimMcpIdentity(recordField(call, "mcp"));
+        const reason = recordString(params, "reason");
         const createdAt = yield* DateTime.now;
         const sourceTurnId = recordString(recordField(params, "source"), "turn_id");
         const active = activeTurn;
@@ -1544,7 +1612,22 @@ export const makeDimAdapter = Effect.fn("DimAdapter.make")(function* (options: D
           ...(turn === null ? {} : { providerTurnId: turn.providerTurn.id }),
           nativeRequestId,
         });
-        const requestKind = dimApprovalKind(name);
+        const requestKind = dimApprovalKind(name, callInput);
+        const resourceAccess =
+          name === DIM_RESOURCE_ACCESS_TOOL ? dimResourceAccess(callInput) : null;
+        const resourceWriteBlocked =
+          resourceAccess !== null &&
+          resourceAccess.mode === "write" &&
+          appliedPreset === "read-only";
+        const resourcePath =
+          resourceAccess === null ? null : dimResourceGrantPath(reason, resourceAccess);
+        const sessionGrantWarning = dimSessionGrantWarning({ name, callInput });
+        const approvalSessionId = threadState?.sessionId ?? recordString(params, "sessionId");
+        const sessionGrant =
+          resourceAccess === null &&
+          dimFileGrantTarget({ name, callInput }) !== null &&
+          approvalSessionId !== undefined &&
+          (yield* sessionGrantOffered(approvalSessionId, recordString(params, "env")));
         const threadId = turn?.turnInput.threadId ?? input.threadId;
         const providerThreadId = threadState?.providerThread.id ?? null;
         const nativeRef = {
@@ -1591,34 +1674,56 @@ export const makeDimAdapter = Effect.fn("DimAdapter.make")(function* (options: D
           parentItemId: null,
           ordinal: turn === null ? 0 : itemOrdinal(turn, `approval:${nativeRequestId}`),
           status: "waiting",
-          title: name,
+          title: dimToolTitle(name, callInput) ?? name,
           startedAt: createdAt,
           completedAt: null,
           updatedAt: createdAt,
           type: "approval_request",
           requestId,
           requestKind,
-          prompt: name,
-          ...(recordString(params, "reason") === undefined
-            ? {}
-            : { reason: recordString(params, "reason")! }),
-          options: dimApprovalOptions(),
+          prompt:
+            resourceAccess === null
+              ? dimApprovalPrompt({
+                  name,
+                  callInput,
+                  ...(mcp === undefined ? {} : { mcp }),
+                })
+              : dimResourceAccessPrompt({
+                  access: resourceAccess,
+                  resolvedPath: resourcePath,
+                  ...(reason === undefined ? {} : { reason }),
+                  blockedByReadOnly: resourceWriteBlocked,
+                }),
+          appName: dimApprovalAppName(mcp),
+          ...(reason === undefined ? {} : { reason: resourceAccess?.reason ?? reason }),
+          options: dimApprovalOptions({
+            resourceAccess,
+            resourceWriteBlocked,
+            sessionGrant,
+            ...(sessionGrantWarning === undefined ? {} : { sessionGrantWarning }),
+          }),
         };
         pendingApprovals.set(nativeRequestId, {
           nativeRequestId,
           requestId,
+          resourceAccess,
+          resourceWriteBlocked,
+          sessionGrant,
+          answer: null,
+          refusal: null,
           runtimeRequest,
           node,
           turnItem,
         });
+        // The card carries the prompt and options; the request must not become answerable first.
+        yield* emit({ type: "node.updated", driver: DIM_PROVIDER, node });
+        yield* emit({ type: "turn_item.updated", driver: DIM_PROVIDER, turnItem });
         yield* emit({
           type: "runtime_request.updated",
           driver: DIM_PROVIDER,
           threadId,
           runtimeRequest,
         });
-        yield* emit({ type: "node.updated", driver: DIM_PROVIDER, node });
-        yield* emit({ type: "turn_item.updated", driver: DIM_PROVIDER, turnItem });
       });
 
       const settleApproval = Effect.fn("DimAdapter.settleApproval")(function* (
@@ -1659,6 +1764,48 @@ export const makeDimAdapter = Effect.fn("DimAdapter.make")(function* (options: D
           type: "turn_item.updated",
           driver: DIM_PROVIDER,
           turnItem: approval.turnItem,
+        });
+      });
+
+      /** The card is gone once T3 has the answer, so a changed outcome is told as a notice. */
+      const emitApprovalNotice = Effect.fn("DimAdapter.emitApprovalNotice")(function* (
+        approval: PendingApproval,
+        message: string,
+      ) {
+        const emittedAt = yield* DateTime.now;
+        const nativeItemId = `approval-notice:${approval.nativeRequestId}`;
+        const turn =
+          activeTurn !== null &&
+          approval.node.providerTurnId !== null &&
+          activeTurn.providerTurn.id === approval.node.providerTurnId
+            ? activeTurn
+            : null;
+        yield* emit({
+          type: "turn_item.updated",
+          driver: DIM_PROVIDER,
+          turnItem: {
+            id: idAllocator.derive.turnItemFromProviderItem({
+              driver: DIM_PROVIDER,
+              nativeItemId,
+            }),
+            threadId: approval.node.threadId,
+            runId: approval.node.runId,
+            nodeId: null,
+            providerThreadId: approval.node.providerThreadId,
+            providerTurnId: approval.node.providerTurnId,
+            nativeItemRef: { driver: DIM_PROVIDER, nativeId: nativeItemId, strength: "weak" },
+            parentItemId: null,
+            ordinal:
+              turn === null ? approval.turnItem.ordinal + 1 : itemOrdinal(turn, nativeItemId),
+            status: "completed",
+            title: null,
+            startedAt: emittedAt,
+            completedAt: emittedAt,
+            updatedAt: emittedAt,
+            type: "system_notice",
+            message,
+            level: "warning",
+          },
         });
       });
 
@@ -2168,10 +2315,15 @@ export const makeDimAdapter = Effect.fn("DimAdapter.make")(function* (options: D
 
       const probeSessionMethods = Effect.fn("DimAdapter.probeSessionMethods")(function* (
         sessionId: string,
+        timeout?: Duration.Input,
       ) {
         if (sessionMethods?.sessionId === sessionId) return sessionMethods.names;
         const reply = yield* connection
-          .request("session.methods", { sessionId })
+          .request(
+            "session.methods",
+            { sessionId },
+            timeout === undefined ? undefined : { timeout },
+          )
           .pipe(Effect.orElseSucceed(() => undefined));
         if (reply === undefined) return null;
         const names = new Set(
@@ -2182,6 +2334,21 @@ export const makeDimAdapter = Effect.fn("DimAdapter.make")(function* (options: D
         );
         sessionMethods = { sessionId, names };
         return names;
+      });
+
+      /** Dim's own clients offer a session grant only for approvals it proved to target this machine. */
+      const sessionGrantOffered = Effect.fn("DimAdapter.sessionGrantOffered")(function* (
+        sessionId: string,
+        env: string | undefined,
+      ) {
+        if (grantScopeRefused) return false;
+        // The card is waiting on this probe, so it never holds it for the default request timeout.
+        const methods = yield* probeSessionMethods(sessionId, DIM_APPROVAL_METHODS_TIMEOUT);
+        if (methods === null || !methods.has("session.grants.add")) return false;
+        const environmentsSupported =
+          (connection.hello.features ?? []).includes("session.create.envs") ||
+          methods.has("session.env.get");
+        return env === "local" || (env === undefined && !environmentsSupported);
       });
 
       const modelFromAttach = (reply: unknown): string | null => {
@@ -2830,38 +2997,189 @@ export const makeDimAdapter = Effect.fn("DimAdapter.make")(function* (options: D
           if (session === null) {
             return yield* protocolError("Dim session is not attached");
           }
-          const decision =
-            requestInput.decision === "accept"
-              ? "allow"
-              : requestInput.decision === "decline" || requestInput.decision === "cancel"
-                ? "deny"
-                : "deny";
-          yield* connection
-            .request("approval.respond", {
-              sessionId: session.sessionId,
-              branchId: DIM_BRANCH,
-              requestId: approval.nativeRequestId,
-              decision,
-            })
-            .pipe(
-              Effect.mapError(
-                (cause) =>
-                  new ProviderAdapter.ProviderAdapterRuntimeRequestResponseError({
-                    driver: DIM_PROVIDER,
-                    requestId: requestInput.requestId,
-                    cause,
-                  }),
-              ),
-            );
-          pendingApprovals.delete(approval.nativeRequestId);
-          yield* settleApproval(
-            approval,
-            requestInput.decision === "cancel" ? "cancelled" : "resolved",
-            {
-              ...(requestInput.decision === undefined ? {} : { decision: requestInput.decision }),
+          const asked = requestInput.decision;
+          const allows =
+            asked === "accept" || asked === "acceptForSession" || asked === "acceptAlways";
+          // Only the explicit session option may grant a session; acceptAlways is a one-time allow.
+          const asksSession = asked === "acceptForSession";
+          const asksLonger = asksSession || asked === "acceptAlways";
+          const failResponse = (cause: unknown) =>
+            new ProviderAdapter.ProviderAdapterRuntimeRequestResponseError({
+              driver: DIM_PROVIDER,
+              requestId: requestInput.requestId,
+              cause,
+            });
+          const send = (answer: DimApprovalAnswer) =>
+            connection
+              .request("approval.respond", {
+                sessionId: session.sessionId,
+                branchId: DIM_BRANCH,
+                requestId: approval.nativeRequestId,
+                decision: answer.decision,
+                ...(answer.grantScope === null ? {} : { grantScope: answer.grantScope }),
+              })
+              .pipe(Effect.result);
+          const settle = Effect.fn("DimAdapter.settleApprovalAnswer")(function* (
+            decision: ProviderApprovalDecision | undefined,
+            status: "resolved" | "cancelled" = "resolved",
+          ) {
+            pendingApprovals.delete(approval.nativeRequestId);
+            yield* settleApproval(approval, status, {
+              ...(decision === undefined ? {} : { decision }),
               ...(requestInput.feedback === undefined ? {} : { feedback: requestInput.feedback }),
-            },
-          );
+            });
+          });
+          /** The answer Dim accepted for this approval, whether or not T3 got its reply. */
+          const receipt = () => connection.approvalResolved(approval.nativeRequestId);
+
+          // The mode may have changed since the card was built; a write grant still needs a mode
+          // that can use it.
+          const writeBlocked =
+            approval.resourceWriteBlocked ||
+            (approval.resourceAccess?.mode === "write" && appliedPreset === "read-only");
+          const settledDecision = (answer: DimApprovalAnswer): ProviderApprovalDecision => {
+            if (answer.decision === "deny") {
+              const userDeclined = asked === "decline" || asked === "cancel";
+              return userDeclined ? (asked ?? "decline") : "decline";
+            }
+            return answer.grantScope === "session" ? "acceptForSession" : "accept";
+          };
+          // Only a reply from Dim proves what happened; a notice saying otherwise must wait for it.
+          const explainConfirmed = Effect.fn("DimAdapter.explainApprovalAnswer")(function* (
+            answer: DimApprovalAnswer,
+          ) {
+            if (!allows) return;
+            if (answer.decision === "allow") {
+              if (approval.refusal !== null) {
+                yield* emitApprovalNotice(
+                  approval,
+                  `Dim refused the session-wide grant (${approval.refusal.reason}), so this request was allowed once instead.`,
+                );
+                return;
+              }
+              if (answer.grantScope === null && asksLonger) {
+                yield* emitApprovalNotice(
+                  approval,
+                  asked === "acceptAlways"
+                    ? 'Only "Allow for this session" grants Dim a session, so this request was allowed once.'
+                    : "Dim has no session-wide grant for this approval, so it was allowed once only.",
+                );
+              }
+              return;
+            }
+            if (approval.resourceAccess === null) return;
+            if (approval.refusal !== null) {
+              yield* emitApprovalNotice(
+                approval,
+                `Dim refused to save the session grant (${approval.refusal.reason}), and this request can't be allowed once. Access was denied.`,
+              );
+              return;
+            }
+            yield* emitApprovalNotice(
+              approval,
+              writeBlocked
+                ? "This session is in Supervised (read-only) mode, so write access can't be granted. Switch to Auto-accept edits or Full access and ask again."
+                : 'This request can\'t be allowed once, so nothing was granted. Choose "Allow for this session" (in the "…" menu on desktop and web) and ask again.',
+            );
+          });
+          /** No reply from Dim: never claim the answer did or did not land. */
+          const explainUnconfirmed = Effect.fn("DimAdapter.explainApprovalUnconfirmed")(function* (
+            answer: DimApprovalAnswer,
+          ) {
+            if (!allows) return;
+            const prefix =
+              approval.refusal === null
+                ? ""
+                : `Dim refused the session grant (${approval.refusal.reason}). `;
+            const sessionNote =
+              answer.grantScope === "session" || approval.refusal !== null
+                ? " If it saved a session grant, that grant may already be open."
+                : "";
+            yield* emitApprovalNotice(
+              approval,
+              `${prefix}T3 couldn't confirm your answer with Dim; it may already have taken effect.${sessionNote}`,
+            );
+          });
+
+          approval.answer ??= !allows
+            ? { decision: "deny", grantScope: null }
+            : approval.resourceAccess !== null
+              ? // A resource request has no one-time form: only an explicit session choice allows it.
+                asksSession && !writeBlocked
+                ? { decision: "allow", grantScope: "session" }
+                : { decision: "deny", grantScope: null }
+              : approval.sessionGrant && asksSession
+                ? { decision: "allow", grantScope: "session" }
+                : { decision: "allow", grantScope: null };
+          let answer = approval.answer;
+
+          // Dim already took an answer for this request. A second one would be rejected; a deny is
+          // settled, while an allow may have taken effect without a reply to prove it.
+          const accepted = receipt();
+          if (accepted !== undefined) {
+            const declined = accepted === "deny" && asked !== "cancel";
+            yield* settle(declined ? "decline" : undefined, declined ? "resolved" : "cancelled");
+            if (accepted === "allow") yield* explainUnconfirmed(answer);
+            return;
+          }
+
+          const outcome = yield* send(answer);
+          if (Result.isSuccess(outcome)) {
+            yield* settle(settledDecision(answer), asked === "cancel" ? "cancelled" : "resolved");
+            yield* explainConfirmed(answer);
+            return;
+          }
+          if (dimDecisionCancelled(outcome.failure)) {
+            yield* settle(undefined, "cancelled");
+            return;
+          }
+          if (dimDecisionSettled(outcome.failure)) {
+            yield* settle(undefined, "cancelled");
+            yield* explainUnconfirmed(answer);
+            return;
+          }
+
+          const refusal =
+            answer.grantScope === "session" && isDimRpcError(outcome.failure)
+              ? dimGrantScopeRefusal(outcome.failure)
+              : null;
+          if (refusal === null) {
+            return yield* failResponse(outcome.failure);
+          }
+          if (receipt() !== undefined) {
+            yield* settle(undefined, "cancelled");
+            yield* emitApprovalNotice(
+              approval,
+              refusal.unsupported
+                ? "This Dim version doesn't accept session grants, so nothing was confirmed."
+                : `Dim could not save the session grant (${refusal.reason}), so nothing was allowed.`,
+            );
+            return;
+          }
+
+          approval.refusal = refusal;
+          if (refusal.unsupported) grantScopeRefused = true;
+          answer =
+            approval.resourceAccess !== null
+              ? { decision: "deny", grantScope: null }
+              : { decision: "allow", grantScope: null };
+          approval.answer = answer;
+          const narrowed = yield* send(answer);
+          if (Result.isSuccess(narrowed)) {
+            yield* settle(settledDecision(answer));
+            yield* explainConfirmed(answer);
+            return;
+          }
+          if (dimDecisionCancelled(narrowed.failure)) {
+            yield* settle(undefined, "cancelled");
+            return;
+          }
+          if (dimDecisionSettled(narrowed.failure)) {
+            yield* settle(undefined, "cancelled");
+            yield* explainUnconfirmed(answer);
+            return;
+          }
+          return yield* failResponse(narrowed.failure);
         }),
         unloadThread: Effect.fn("DimAdapter.unloadThread")(function* () {
           const session = threadState;
