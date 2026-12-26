@@ -53,6 +53,8 @@ export interface DimDaemon {
   readonly productHome: string;
   /** Connects, starting the daemon when no one answers and no socket override is set. */
   readonly ensure: () => Effect.Effect<DimHelloResult, DimDaemonFailure>;
+  /** Reads the daemon's handshake without starting it. */
+  readonly probe?: () => Effect.Effect<DimHelloResult, DimDaemonFailure>;
   readonly connect: (
     clientName: string,
   ) => Effect.Effect<DimConnection, DimDaemonFailure, Scope.Scope>;
@@ -244,6 +246,7 @@ export const makeDimDaemon = Effect.fn("DimDaemon.make")(function* (options: Dim
     nativeHome,
     productHome,
     ensure,
+    probe: () => probe(endpoint),
     connect: Effect.fn("DimDaemon.connect")(function* (clientName: string) {
       yield* ensure();
       return yield* connectDim({ endpoint, clientName });

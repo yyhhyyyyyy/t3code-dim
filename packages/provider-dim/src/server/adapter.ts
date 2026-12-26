@@ -23,6 +23,7 @@ import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Queue from "effect/Queue";
@@ -81,12 +82,13 @@ import {
   dimEvent,
   dimState,
   type DimCreateResult,
+  type DimHelloResult,
   type DimHistoryResult,
   type DimNotice,
   type DimSessionEvent,
 } from "./protocol.ts";
 import type { McpProviderSessionConfig } from "@t3tools/provider-core/server/mcpSession";
-import type { DimDaemonError } from "./daemon.ts";
+import type { DimDaemonError, DimDaemonFailure } from "./daemon.ts";
 import { dimMcpBindingId } from "./mcpBinding.ts";
 import { dimSkillMentionText, hasDimSkillMention } from "./prompts.ts";
 import { DimRpcError, type DimConnection, type DimConnectionError } from "./transport.ts";
@@ -198,6 +200,7 @@ const STREAM_FLUSH_MS = 50;
 const DIM_MCP_LEASE_RENEW = "15 seconds";
 const DIM_MCP_ATTACH_TIMEOUT = "5 seconds";
 const DIM_CONTEXT_USAGE_TIMEOUT = "2 seconds";
+const DIM_CAPABILITY_PROBE_TIMEOUT = "2 seconds";
 const DIM_STEER_TIMEOUT = "10 seconds";
 const DIM_SKILLS_TIMEOUT = "3 seconds";
 const DIM_MAX_SEEN_EVENT_IDS = 2_048;
@@ -219,6 +222,8 @@ export interface DimAdapterOptions {
   readonly instanceId: ProviderInstanceId;
   readonly connections: DimConnectionFactory;
   readonly modelContextWindows?: Ref.Ref<ReadonlyMap<string, number>>;
+  /** Reads the daemon handshake without starting a session. */
+  readonly probeHello?: () => Effect.Effect<DimHelloResult, DimDaemonFailure>;
   /** Turns Dim starts with no T3 turn open, such as a finished background command's wake, become runs here. */
   readonly continuationRequests?: {
     readonly offer: (
@@ -438,12 +443,40 @@ export const makeDimAdapter = Effect.fn("DimAdapter.make")(function* (options: D
   const fileSystem = yield* FileSystem.FileSystem;
   const contextWindows: Ref.Ref<ReadonlyMap<string, number>> =
     options.modelContextWindows ?? (yield* Ref.make<ReadonlyMap<string, number>>(new Map()));
+  // Before a hello, keep the previous claim: the snapshot stays false, and a daemon without
+  // `session.fork` is refused once its hello arrives and again before any fork call.
+  let supportsConversationRollback = true;
+  let handshakeKnown = false;
+  const readDaemonHandshake = Effect.gen(function* () {
+    if (handshakeKnown) return;
+    handshakeKnown = true;
+    if (options.probeHello === undefined) return;
+    const hello = yield* options.probeHello().pipe(
+      Effect.timeoutOption(DIM_CAPABILITY_PROBE_TIMEOUT),
+      Effect.orElseSucceed(() => Option.none()),
+    );
+    if (Option.isSome(hello)) {
+      supportsConversationRollback = hello.value.features?.includes("session.fork") === true;
+    }
+  });
+  const currentCapabilities = (): OrchestrationV2ProviderCapabilities =>
+    supportsConversationRollback
+      ? DIM_CAPABILITIES
+      : {
+          ...DIM_CAPABILITIES,
+          threads: { ...DIM_CAPABILITIES.threads, canRollbackThread: false },
+          checkpointing: {
+            ...DIM_CAPABILITIES.checkpointing,
+            providerCanRollbackConversation: false,
+          },
+        };
 
   return {
     instanceId: options.instanceId,
     driver: DIM_PROVIDER,
-    getCapabilities: Effect.fn("DimAdapter.getCapabilities")(function () {
-      return Effect.succeed(DIM_CAPABILITIES);
+    getCapabilities: Effect.fn("DimAdapter.getCapabilities")(function* () {
+      yield* readDaemonHandshake;
+      return currentCapabilities();
     }),
     planSelectionTransition: Effect.fn("DimAdapter.planSelectionTransition")(function () {
       return Effect.succeed(turnScopedSelectionTransition());
@@ -464,6 +497,8 @@ export const makeDimAdapter = Effect.fn("DimAdapter.make")(function* (options: D
               }),
           ),
         );
+      supportsConversationRollback = connection.hello.features?.includes("session.fork") === true;
+      handshakeKnown = true;
       const events = yield* Queue.unbounded<
         ProviderAdapter.ProviderAdapterEvent,
         ProviderAdapter.ProviderAdapterError | Cause.Done
@@ -478,7 +513,7 @@ export const makeDimAdapter = Effect.fn("DimAdapter.make")(function* (options: D
         status: "starting",
         cwd: input.runtimePolicy.cwd ?? host.paths.cwd,
         model: input.modelSelection.model,
-        capabilities: DIM_CAPABILITIES,
+        capabilities: currentCapabilities(),
         extensionStatuses: [],
         createdAt,
         updatedAt: createdAt,
@@ -2962,6 +2997,9 @@ export const makeDimAdapter = Effect.fn("DimAdapter.make")(function* (options: D
               return yield* protocolError(
                 "Cannot roll back while a Dim request waits for an answer",
               );
+            }
+            if (!supportsConversationRollback) {
+              return yield* protocolError("Dim does not support conversation rollback");
             }
             const sourceNativeId = rollbackInput.providerThread.nativeThreadRef?.nativeId;
             if (sourceNativeId === null || sourceNativeId === undefined) {

@@ -43,6 +43,7 @@ import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
 
 import { DIM_PROVIDER, makeDimAdapter } from "./adapter.ts";
+import { DimDaemonError } from "./daemon.ts";
 import { dimMcpBindingId } from "./mcpBinding.ts";
 import type { DimNotice } from "./protocol.ts";
 import type { DimConnection } from "./transport.ts";
@@ -117,6 +118,7 @@ class FakeDim {
   failSkills = false;
   attachTitle: string | null = null;
   attachedRunning = false;
+  features: string[] = ["session.create", "session.submit", "session.fork"];
   skills: ReadonlyArray<{ readonly name: string; readonly userInvocable: boolean }> = [
     { name: "dimfixture", userInvocable: true },
     { name: "operatoronly", userInvocable: false },
@@ -160,7 +162,7 @@ class FakeDim {
       serverVersion: "0.1.0-alpha.26",
       protocolVersion: 4,
       daemonProfile: { kind: "mock" as const },
-      features: ["session.create", "session.submit"],
+      features: this.features,
     };
   }
 
@@ -411,9 +413,11 @@ const openHarness = (input?: {
   readonly modelSelection?: ModelSelection;
   readonly initialNativeThreadId?: string;
   readonly continuations?: Array<ProviderContinuationRequests.ProviderContinuationRequest>;
+  readonly features?: ReadonlyArray<string>;
 }) =>
   Effect.gen(function* () {
     const fake = yield* makeFakeDim;
+    if (input?.features !== undefined) fake.features = [...input.features];
     const continuations = input?.continuations;
     const adapter = yield* makeDimAdapter({
       instanceId: INSTANCE_ID,
@@ -449,7 +453,7 @@ const openHarness = (input?: {
           if (predicate(event)) return event;
         }
       });
-    return { fake, runtime, events, waitFor };
+    return { adapter, fake, runtime, events, waitFor };
   });
 
 const ensureThread = (runtime: ProviderAdapter.ProviderAdapterSessionRuntime) =>
@@ -1879,6 +1883,76 @@ describe("DimAdapter T3 MCP binding", () => {
 });
 
 describe("DimAdapter fork", () => {
+  it.effect("reads rollback support before the first session opens", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakeDim;
+      fake.features = ["session.create", "session.submit"];
+      const adapter = yield* makeDimAdapter({
+        instanceId: INSTANCE_ID,
+        connections: { connect: () => Effect.succeed(fake.connection) },
+        probeHello: () => Effect.succeed(fake.connection.hello),
+      });
+      const capabilities = yield* adapter.getCapabilities();
+      assert.strictEqual(capabilities.threads.canRollbackThread, false);
+      assert.strictEqual(capabilities.checkpointing.providerCanRollbackConversation, false);
+    }).pipe(Effect.scoped, Effect.provide(layers)),
+  );
+
+  it.effect("keeps rollback when a forking daemon is probed before the first session", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakeDim;
+      fake.features = ["session.create", "session.submit", "session.fork"];
+      const adapter = yield* makeDimAdapter({
+        instanceId: INSTANCE_ID,
+        connections: { connect: () => Effect.succeed(fake.connection) },
+        probeHello: () => Effect.succeed(fake.connection.hello),
+      });
+      const capabilities = yield* adapter.getCapabilities();
+      assert.strictEqual(capabilities.threads.canRollbackThread, true);
+      assert.strictEqual(capabilities.checkpointing.providerCanRollbackConversation, true);
+    }).pipe(Effect.scoped, Effect.provide(layers)),
+  );
+
+  it.effect("keeps the previous claim when the handshake is not known", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakeDim;
+      fake.features = ["session.create", "session.submit"];
+      const adapter = yield* makeDimAdapter({
+        instanceId: INSTANCE_ID,
+        connections: { connect: () => Effect.succeed(fake.connection) },
+        probeHello: () => Effect.fail(new DimDaemonError({ detail: "daemon offline" })),
+      });
+      const capabilities = yield* adapter.getCapabilities();
+      assert.strictEqual(capabilities.threads.canRollbackThread, true);
+    }).pipe(Effect.scoped, Effect.provide(layers)),
+  );
+
+  it.effect("refuses rollback when the daemon cannot fork", () =>
+    Effect.gen(function* () {
+      const harness = yield* openHarness({ features: ["session.create", "session.submit"] });
+      const thread = yield* ensureThread(harness.runtime);
+      const capabilities = yield* harness.adapter.getCapabilities();
+      assert.strictEqual(capabilities.threads.canRollbackThread, false);
+      assert.strictEqual(capabilities.checkpointing.providerCanRollbackConversation, false);
+
+      const result = yield* harness.runtime
+        .rollbackThread({
+          providerThread: thread,
+          target: {
+            type: "provider_turn",
+            checkpointId: CheckpointId.make("checkpoint-1"),
+            appRunOrdinal: 1,
+            providerTurn: providerTurnStub(thread.id, "turn-a"),
+          },
+          providerThreadTurns: [],
+        })
+        .pipe(Effect.result);
+
+      assert.strictEqual(result._tag, "Failure");
+      assert.lengthOf(harness.fake.requestsOf("session.fork"), 0);
+    }).pipe(Effect.scoped, Effect.provide(layers)),
+  );
+
   it.effect("forks at the selected turn's turn/end sequence", () =>
     Effect.gen(function* () {
       const harness = yield* openHarness();
