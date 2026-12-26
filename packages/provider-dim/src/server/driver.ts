@@ -135,6 +135,7 @@ export const DimDriver: ProviderDriver<DimSettings, DimDriverEnv> = {
       connections: {
         connect: ({ clientName }) => daemon.connect(clientName),
       },
+      ...(daemon.probe === undefined ? {} : { probeHello: daemon.probe }),
       continuationRequests: yield* ProviderContinuationRequests.ProviderContinuationRequests,
     });
     const continuationIdentity = defaultProviderContinuationIdentity({

@@ -75,6 +75,7 @@ it.live("lists selectable Dim models even when provider.list omits Dim OAuth", (
     });
     assert.strictEqual(snapshot.status, "ready");
     assert.strictEqual(snapshot.supportsTextGeneration, false);
+    assert.strictEqual(snapshot.supportsConversationRollback, false);
     assert.deepStrictEqual(
       snapshot.models.map(({ slug, subProvider }) => [slug, subProvider]),
       [
@@ -86,6 +87,26 @@ it.live("lists selectable Dim models even when provider.list omits Dim OAuth", (
       (yield* Ref.get(modelContextWindows)).get("dimcode-api-oauth/example-model"),
       128000,
     );
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live("advertises conversation rollback only when the daemon can fork", () =>
+  Effect.gen(function* () {
+    const modelContextWindows = yield* Ref.make<ReadonlyMap<string, number>>(new Map());
+    const forking = { ...hello, features: [...hello.features, "session.fork"] };
+    const snapshot = yield* checkDimProviderStatus({
+      settings,
+      environment: process.env,
+      modelContextWindows,
+      daemon: {
+        endpoint: "/fixture/dim.sock",
+        nativeHome: "/fixture/rust",
+        productHome: "/fixture",
+        ensure: () => Effect.succeed(forking),
+        connect: () => Effect.succeed(connection(() => Effect.succeed({}))),
+      },
+    });
+    assert.strictEqual(snapshot.supportsConversationRollback, true);
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 

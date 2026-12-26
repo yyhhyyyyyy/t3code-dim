@@ -280,6 +280,8 @@ export const checkDimProviderStatus = Effect.fn("DimProvider.checkStatus")(funct
 
   yield* Ref.set(input.modelContextWindows, contextWindows);
   const status: ServerProviderState = models.length === 0 ? "warning" : "ready";
+  // A daemon without `session.fork` has no native truncation to roll back to.
+  const supportsConversationRollback = hello.success.features?.includes("session.fork") === true;
   return {
     ...base,
     checkedAt,
@@ -287,6 +289,7 @@ export const checkDimProviderStatus = Effect.fn("DimProvider.checkStatus")(funct
     version: hello.success.serverVersion,
     status,
     auth,
+    supportsConversationRollback,
     setup: { canInstall: false, canAuthenticate },
     ...(usageLimits === undefined ? {} : { usageLimits }),
     ...(status === "warning"
