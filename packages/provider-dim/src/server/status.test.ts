@@ -73,6 +73,7 @@ it.live("lists selectable Dim models even when provider.list omits Dim OAuth", (
       },
     });
     assert.strictEqual(snapshot.status, "ready");
+    assert.strictEqual(snapshot.supportsTextGeneration, false);
     assert.deepStrictEqual(
       snapshot.models.map(({ slug, subProvider }) => [slug, subProvider]),
       [
